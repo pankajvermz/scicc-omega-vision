@@ -1,0 +1,31 @@
+package com.scicc.omega.vision.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.settingsDataStore by preferencesDataStore(name = "scicc_settings")
+
+class SettingsStore(context: Context) {
+    private val store = context.applicationContext.settingsDataStore
+
+    val apiKey: Flow<String> = store.data.map { it[KEY_API] ?: "" }
+    val useWebSearch: Flow<Boolean> = store.data.map { it[KEY_WEB] ?: true }
+
+    suspend fun setApiKey(value: String) {
+        store.edit { it[KEY_API] = value }
+    }
+
+    suspend fun setUseWebSearch(value: Boolean) {
+        store.edit { it[KEY_WEB] = value }
+    }
+
+    private companion object {
+        val KEY_API = stringPreferencesKey("gemini_api_key")
+        val KEY_WEB = booleanPreferencesKey("use_web_search")
+    }
+}
