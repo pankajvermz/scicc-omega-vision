@@ -1,0 +1,29 @@
+name: Build Debug APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract original Android project
+        run: |
+          unzip -o project-source.zip -d .
+          cp -a scicc-omega-vision/. .
+          rm -rf scicc-omega-vision project-source.zip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scicc-omega-vision-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
