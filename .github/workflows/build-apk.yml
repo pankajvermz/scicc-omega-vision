@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, gemini-interactions-ai-index]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -38,10 +38,11 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: github.event_name != 'pull_request'
+      - name: Publish APK release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: SCICC-OMEGA Vision build ${{ github.run_number }}
+          name: Debug APK build ${{ github.run_number }} (${{ github.ref_name }})
+          prerelease: true
           files: app/build/outputs/apk/debug/app-debug.apk
