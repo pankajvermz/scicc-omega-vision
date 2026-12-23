@@ -20,6 +20,10 @@ interface ImageDao {
     @Query("SELECT DISTINCT category FROM image_observations ORDER BY category ASC")
     fun observeCategories(): Flow<List<String>>
 
+    /** Photos that are already analyzed with the current version (and after [since] if set). */
+    @Query("SELECT uri FROM image_observations WHERE version >= :version AND analyzedAtMs >= :since")
+    suspend fun scannedUris(version: Int, since: Long): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(observation: ImageObservation)
 

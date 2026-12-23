@@ -16,6 +16,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.scicc.omega.vision.engine.ScanWorker
 import com.scicc.omega.vision.ui.MainScreen
 import com.scicc.omega.vision.ui.MainViewModel
 import com.scicc.omega.vision.ui.OmegaTheme
@@ -28,6 +29,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
+        // Picks up new photos every few hours, also after the phone was off or restarted.
+        ScanWorker.schedulePeriodic(applicationContext)
         setContent {
             OmegaTheme {
                 val vm: MainViewModel = viewModel()
@@ -46,5 +49,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // The app scans in the foreground while it is open.
+        ScanWorker.cancel(applicationContext)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Leaving the app: keep scanning in the background until everything is done.
+        ScanWorker.enqueue(applicationContext)
     }
 }

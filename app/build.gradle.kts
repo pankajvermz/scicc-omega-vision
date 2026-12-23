@@ -16,7 +16,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = maxOf(2, ciRunNumber)
-        versionName = "1.3.0"
+        versionName = "1.3.1"
 
         // CI run number = release tag build-N; the in-app update check compares against it.
         buildConfigField("int", "BUILD_NUMBER", ciRunNumber.toString())
@@ -78,6 +78,8 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:text-recognition:16.0.1")

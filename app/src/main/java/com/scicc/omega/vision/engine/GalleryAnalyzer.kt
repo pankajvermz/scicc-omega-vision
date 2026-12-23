@@ -17,6 +17,8 @@ import com.scicc.omega.vision.data.ImageObservation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -39,22 +41,31 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
     )
 
     /**
-     * Scans MediaStore (newest first) and analyzes images on-device.
-     * Images analyzed with an older analysis version are analyzed again automatically.
+     * Scans MediaStore (newest first) and analyzes only the photos that are not done yet.
+     * Every photo is saved as soon as it is analyzed, so an interrupted scan (app closed, phone
+     * off) continues where it stopped. [forceReanalyze] starts a full re-analysis that is also
+     * resumable (see [ScanState]). Only one scan runs at a time, in the app or in the background.
      * @return number of images analyzed in this run
      */
     suspend fun scan(
         forceReanalyze: Boolean = false,
         onProgress: (ScanProgress) -> Unit = {}
     ): Int = withContext(Dispatchers.IO) {
+        scanLock.withLock { runScan(forceReanalyze, onProgress) }
+    }
+
+    private suspend fun runScan(forceReanalyze: Boolean, onProgress: (ScanProgress) -> Unit): Int {
+        if (forceReanalyze) ScanState.begin(context)
+        val since = ScanState.pendingSince(context)
         val all = queryMediaStore()
-        val known: Set<String> =
-            if (forceReanalyze) emptySet()
-            else dao.getAll().filter { it.version >= ANALYSIS_VERSION }.map { it.uri }.toHashSet()
+        val known: Set<String> = dao.scannedUris(ANALYSIS_VERSION, since).toHashSet()
         val pending = all.filter { it.uri.toString() !in known }
         val total = pending.size
         onProgress(ScanProgress(0, total, ""))
-        if (total == 0) return@withContext 0
+        if (total == 0) {
+            ScanState.finish(context)
+            return 0
+        }
 
         val labeler = ImageLabeling.getClient(
             ImageLabelerOptions.Builder().setConfidenceThreshold(CONFIDENCE_THRESHOLD).build()
@@ -80,7 +91,8 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
             recognizer.close()
             faceDetector.close()
         }
-        done
+        ScanState.finish(context)
+        return done
     }
 
     private suspend fun analyzeOne(
@@ -199,9 +211,10 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
     }
 
     private companion object {
-        const val ANALYSIS_VERSION = 3
+        const val ANALYSIS_VERSION = 4
         const val CONFIDENCE_THRESHOLD = 0.5f
         const val MAX_ANALYSIS_SIDE = 1600
         const val OCR_CAP = 2000
+        val scanLock = Mutex()
     }
 }
