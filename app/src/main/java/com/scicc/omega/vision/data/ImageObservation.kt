@@ -14,6 +14,7 @@ data class ImageObservation(
     val dateAddedSec: Long,
     val width: Int,
     val height: Int,
+    /** One or more categories separated by '|', best match first. */
     val category: String,
     /** JSON array of strings formatted like "Label (92%)". */
     val labelsJson: String,
@@ -31,4 +32,8 @@ data class ImageObservation(
     } catch (e: Exception) {
         emptyList()
     }
+
+    /** All categories this image belongs to; the first one is the primary. */
+    fun categories(): List<String> =
+        category.split('|').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("Uncategorized") }
 }

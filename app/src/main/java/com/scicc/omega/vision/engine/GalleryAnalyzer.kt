@@ -5,6 +5,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.google.mlkit.vision.text.TextRecognition
@@ -37,7 +40,7 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
 
     /**
      * Scans MediaStore (newest first) and analyzes images on-device.
-     * Already analyzed URIs are skipped unless [forceReanalyze] is true.
+     * Images analyzed with an older analysis version are analyzed again automatically.
      * @return number of images analyzed in this run
      */
     suspend fun scan(
@@ -46,7 +49,8 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
     ): Int = withContext(Dispatchers.IO) {
         val all = queryMediaStore()
         val known: Set<String> =
-            if (forceReanalyze) emptySet() else dao.getAll().map { it.uri }.toHashSet()
+            if (forceReanalyze) emptySet()
+            else dao.getAll().filter { it.version >= ANALYSIS_VERSION }.map { it.uri }.toHashSet()
         val pending = all.filter { it.uri.toString() !in known }
         val total = pending.size
         onProgress(ScanProgress(0, total, ""))
@@ -56,18 +60,25 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
             ImageLabelerOptions.Builder().setConfidenceThreshold(CONFIDENCE_THRESHOLD).build()
         )
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        val faceDetector = FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setMinFaceSize(0.05f)
+                .build()
+        )
         var done = 0
         try {
             for ((index, entry) in pending.withIndex()) {
                 coroutineContext.ensureActive()
                 onProgress(ScanProgress(index + 1, total, entry.displayName))
-                val observation = analyzeOne(entry, labeler, recognizer)
+                val observation = analyzeOne(entry, labeler, recognizer, faceDetector)
                 dao.upsert(observation)
                 done++
             }
         } finally {
             labeler.close()
             recognizer.close()
+            faceDetector.close()
         }
         done
     }
@@ -75,10 +86,12 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
     private suspend fun analyzeOne(
         entry: MediaEntry,
         labeler: com.google.mlkit.vision.label.ImageLabeler,
-        recognizer: com.google.mlkit.vision.text.TextRecognizer
+        recognizer: com.google.mlkit.vision.text.TextRecognizer,
+        faceDetector: FaceDetector
     ): ImageObservation {
         var labels: List<Pair<String, Float>> = emptyList()
         var ocr = ""
+        var faces = 0
         var width = entry.width
         var height = entry.height
 
@@ -105,12 +118,21 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
             } catch (e: Exception) {
                 // OCR is optional
             }
+            try {
+                faces = faceDetector.process(image).await().size
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // face detection is optional
+            }
             loaded.bitmap.recycle()
         }
 
-        val category = CategoryClassifier.classify(labels, ocr, entry.bucketName, entry.displayName)
+        val categories = CategoryClassifier.classify(labels, ocr, entry.bucketName, entry.displayName, faces)
         val formatted = JSONArray()
+        if (faces > 0) formatted.put("Faces detected: $faces")
         labels.forEach { (text, conf) -> formatted.put("$text (${(conf * 100).roundToInt()}%)") }
+        val faceWords = if (faces > 0) "face person people " else ""
 
         return ImageObservation(
             uri = entry.uri.toString(),
@@ -121,12 +143,13 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
             dateAddedSec = entry.dateAddedSec,
             width = width,
             height = height,
-            category = category,
+            category = categories.joinToString("|"),
             labelsJson = formatted.toString(),
-            rawLabels = labels.joinToString(" ") { it.first.lowercase() },
+            rawLabels = faceWords + labels.joinToString(" ") { it.first.lowercase() },
             ocrText = ocr,
             topConfidence = labels.firstOrNull()?.second ?: 0f,
-            analyzedAtMs = System.currentTimeMillis()
+            analyzedAtMs = System.currentTimeMillis(),
+            version = ANALYSIS_VERSION
         )
     }
 
@@ -174,7 +197,8 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
     }
 
     private companion object {
-        const val CONFIDENCE_THRESHOLD = 0.55f
+        const val ANALYSIS_VERSION = 2
+        const val CONFIDENCE_THRESHOLD = 0.5f
         const val MAX_ANALYSIS_SIDE = 1600
         const val OCR_CAP = 2000
     }

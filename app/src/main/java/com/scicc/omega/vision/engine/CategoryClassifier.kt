@@ -2,11 +2,15 @@ package com.scicc.omega.vision.engine
 
 import java.util.Locale
 
-/** Weighted keyword + folder + OCR word-count classifier. Fully offline. */
+/**
+ * Weighted keyword + folder + OCR + face-count classifier. Fully offline.
+ * An image can belong to several categories (best match first).
+ */
 object CategoryClassifier {
     const val DOCUMENTS = "Documents & Receipts"
     const val SCREENSHOTS = "Screenshots & Docs"
     const val PEOPLE = "People & Portraits"
+    const val GROUPS = "Group Photos"
     const val NATURE = "Nature & Outdoors"
     const val FOOD = "Food & Drink"
     const val VEHICLES = "Vehicles & Transport"
@@ -16,7 +20,7 @@ object CategoryClassifier {
     const val UNCATEGORIZED = "Uncategorized"
 
     val ALL = listOf(
-        DOCUMENTS, SCREENSHOTS, PEOPLE, NATURE, FOOD,
+        DOCUMENTS, SCREENSHOTS, PEOPLE, GROUPS, NATURE, FOOD,
         VEHICLES, TECH, ANIMALS, PLACES, UNCATEGORIZED
     )
 
@@ -44,7 +48,7 @@ object CategoryClassifier {
                 "person", "people", "face", "selfie", "smile", "portrait", "man", "woman",
                 "boy", "girl", "child", "baby", "crowd", "hair", "beard", "human", "skin",
                 "eyebrow", "forehead", "cheek", "lip", "wedding", "bride", "fashion",
-                "dress", "suit", "toddler", "friendship", "team"
+                "dress", "suit", "toddler", "friendship", "team", "hand", "finger"
             )
         ),
         Rule(
@@ -104,7 +108,15 @@ object CategoryClassifier {
 
     private val weakKeywords = setOf(
         "text", "font", "screen", "icon", "room", "window", "sky", "road", "form",
-        "display", "camera", "sun", "team", "cup", "door", "suit", "dress", "software"
+        "display", "camera", "sun", "team", "cup", "door", "suit", "dress", "software",
+        "hand", "finger", "skin", "fur", "mammal", "wildlife", "furniture", "paper"
+    )
+
+    /** Only these labels can put a photo into Animals & Pets (generic ones like Fur/Mammal cannot). */
+    private val strongAnimals = setOf(
+        "dog", "cat", "bird", "animal", "pet", "horse", "fish", "cow", "puppy", "kitten",
+        "insect", "butterfly", "reptile", "rabbit", "elephant", "lion", "tiger", "deer",
+        "snake", "duck", "monkey", "bear"
     )
 
     private val receiptWords = setOf(
@@ -120,19 +132,23 @@ object CategoryClassifier {
 
     /**
      * @param labels ML Kit labels as (text, confidence 0..1)
+     * @param faceCount number of faces found by ML Kit face detection
+     * @return categories, best match first (1 to 3 entries)
      */
     fun classify(
         labels: List<Pair<String, Float>>,
         ocrText: String,
         bucketName: String,
-        displayName: String
-    ): String {
+        displayName: String,
+        faceCount: Int = 0
+    ): List<String> {
         val scores = HashMap<String, Float>()
         fun add(category: String, value: Float) {
             scores[category] = (scores[category] ?: 0f) + value
         }
 
         // 1. ML Kit labels
+        var strongAnimalConfidence = 0f
         for ((label, confidence) in labels) {
             val lower = label.lowercase(Locale.ROOT)
             val words = lower.split(splitter).filter { it.isNotEmpty() }.toSet()
@@ -141,12 +157,23 @@ object CategoryClassifier {
                     if (matches(lower, words, keyword)) {
                         val strength = if (keyword in weakKeywords) 0.5f else 1f
                         add(rule.category, rule.weight * confidence * 2f * strength)
+                        if (rule.category == ANIMALS && keyword in strongAnimals) {
+                            strongAnimalConfidence = maxOf(strongAnimalConfidence, confidence)
+                        }
                     }
                 }
             }
         }
+        // Animals need a real animal label, not just Fur / Mammal / Wildlife.
+        if (strongAnimalConfidence < 0.6f) scores.remove(ANIMALS)
 
-        // 2. Folder and file name hints
+        // 2. Faces: a detected face means the photo is about people.
+        if (faceCount > 0) {
+            add(PEOPLE, 5f + minOf(faceCount, 6) * 0.8f)
+            if (faceCount >= 3) add(GROUPS, 4f)
+        }
+
+        // 3. Folder and file name hints
         val bucket = bucketName.lowercase(Locale.ROOT)
         val name = displayName.lowercase(Locale.ROOT)
         val screenshotContext = bucket.contains("screenshot") ||
@@ -156,7 +183,7 @@ object CategoryClassifier {
         if (listOf("receipt", "invoice", "scan", "bill").any { name.contains(it) }) add(DOCUMENTS, 3f)
         if (bucket.contains("selfie") || name.contains("selfie") || name.contains("portrait")) add(PEOPLE, 3f)
 
-        // 3. OCR word count and receipt vocabulary
+        // 4. OCR word count and receipt vocabulary
         val ocrWords = ocrText.lines().flatMap { it.split(' ') }.filter { it.isNotBlank() }
         val wordCount = ocrWords.size
         val receiptHits = ocrWords.count {
@@ -174,7 +201,12 @@ object CategoryClassifier {
             wordCount >= 8 && screenshotContext -> add(SCREENSHOTS, 1f)
         }
 
-        val best = scores.entries.maxByOrNull { it.value } ?: return UNCATEGORIZED
-        return if (best.value < 1.2f) UNCATEGORIZED else best.key
+        val sorted = scores.entries.filter { it.value >= 1.2f }.sortedByDescending { it.value }
+        if (sorted.isEmpty()) return listOf(UNCATEGORIZED)
+        val top = sorted.first().value
+        return sorted
+            .filterIndexed { index, e -> index == 0 || e.value >= maxOf(1.8f, top * 0.4f) }
+            .take(3)
+            .map { it.key }
     }
 }
