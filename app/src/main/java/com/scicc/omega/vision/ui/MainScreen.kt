@@ -327,10 +327,10 @@ private fun GalleryTab(
     modifier: Modifier = Modifier
 ) {
     val counts = remember(observations) {
-        observations.groupingBy { it.category }.eachCount().entries.sortedByDescending { it.value }
+        observations.flatMap { it.categories() }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
     }
     val filtered = remember(observations, selected) {
-        if (selected == null) observations else observations.filter { it.category == selected }
+        if (selected == null) observations else observations.filter { selected in it.categories() }
     }
 
     Column(modifier) {
@@ -407,7 +407,7 @@ private fun Thumbnail(obs: ImageObservation, onClick: () -> Unit) {
             modifier = Modifier.fillMaxSize()
         )
         Text(
-            obs.category,
+            obs.categories().joinToString(" + "),
             color = MaterialTheme.colorScheme.primary,
             fontSize = 10.sp,
             maxLines = 1,
@@ -635,7 +635,7 @@ private fun InspectorDialog(
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color.Black)
                 )
-                InfoRow("Category", obs.category, highlight = true)
+                InfoRow("Categories", obs.categories().joinToString(", "), highlight = true)
                 InfoRow("Folder", obs.bucketName.ifBlank { "-" })
                 InfoRow("Resolution", "${obs.width} x ${obs.height}")
                 InfoRow("Added", date)
