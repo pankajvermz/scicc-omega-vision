@@ -1,56 +1,59 @@
 package com.scicc.omega.vision.ui
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -63,12 +66,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,16 +78,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -95,16 +97,22 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.scicc.omega.vision.data.ImageObservation
-import com.scicc.omega.vision.engine.ScanProgress
+import com.scicc.omega.vision.data.MediaItem
+import com.scicc.omega.vision.data.MediaKind
+import com.scicc.omega.vision.data.toMediaItem
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+private class ViewerState(val items: List<MediaItem>, val index: Int)
+
 @Composable
 fun MainScreen(vm: MainViewModel = viewModel()) {
     val context = LocalContext.current
     val observations by vm.observations.collectAsState()
+    val images by vm.images.collectAsState()
+    val videos by vm.videos.collectAsState()
+    val audios by vm.audios.collectAsState()
     val selectedCategory by vm.selectedCategory.collectAsState()
     val progress by vm.progress.collectAsState()
     val scanning by vm.scanning.collectAsState()
@@ -114,27 +122,37 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     val asking by vm.asking.collectAsState()
     val status by vm.status.collectAsState()
 
-    val permission = if (Build.VERSION.SDK_INT >= 33) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
+    val permissions = remember {
+        if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            )
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
     var hasPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, permissions[0]) == PackageManager.PERMISSION_GRANTED
         )
     }
     val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasPermission = granted }
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result -> hasPermission = result[permissions[0]] == true }
 
+    // 0 Images, 1 Video, 2 Ask AI, 3 Audio, 4 More
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var inspectedUri by rememberSaveable { mutableStateOf<String?>(null) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var imagesSub by rememberSaveable { mutableIntStateOf(0) }
+    var viewer by remember { mutableStateOf<ViewerState?>(null) }
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(hasPermission) {
-        if (hasPermission) vm.startScan(false)
+        if (hasPermission) {
+            vm.loadMedia()
+            vm.startScan(false)
+        }
     }
     LaunchedEffect(status) {
         status?.let {
@@ -144,55 +162,48 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     }
 
     val geminiActive = apiKey.isNotBlank()
-    val inspected = observations.firstOrNull { it.uri == inspectedUri }
+    val obsMap = remember(observations) { observations.associateBy { it.uri } }
+
+    val openMedia: (List<MediaItem>, Int) -> Unit = { items, index ->
+        val item = items.getOrNull(index)
+        if (item != null) {
+            if (item.kind == MediaKind.IMAGE) {
+                viewer = ViewerState(items, index)
+            } else {
+                openExternal(context, item)
+            }
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("SCICC-OMEGA Vision", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text(
-                            "${observations.size} analyzed \u2022 " +
-                                if (geminiActive) "Gemini AI active" else "Offline mode",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { vm.startScan(false) },
-                        enabled = hasPermission && !scanning
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Scan / Refresh")
-                    }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    actionIconContentColor = MaterialTheme.colorScheme.primary
-                )
-            )
-        },
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 NavigationBarItem(
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
+                    selected = tab == 0, onClick = { tab = 0 },
                     icon = { Icon(Icons.Default.PhotoLibrary, contentDescription = null) },
-                    label = { Text("Gallery & Groups") }
+                    label = { Text("Images") }
                 )
                 NavigationBarItem(
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
+                    selected = tab == 1, onClick = { tab = 1 },
+                    icon = { Icon(Icons.Default.Videocam, contentDescription = null) },
+                    label = { Text("Video") }
+                )
+                NavigationBarItem(
+                    selected = tab == 2, onClick = { tab = 2 },
                     icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
-                    label = { Text("Ask AI (All)") }
+                    label = { Text("Ask AI") }
+                )
+                NavigationBarItem(
+                    selected = tab == 3, onClick = { tab = 3 },
+                    icon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                    label = { Text("Audio") }
+                )
+                NavigationBarItem(
+                    selected = tab == 4, onClick = { tab = 4 },
+                    icon = { Icon(Icons.Default.MoreHoriz, contentDescription = null) },
+                    label = { Text("More") }
                 )
             }
         }
@@ -205,26 +216,59 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 .imePadding()
         ) {
             if (!hasPermission) {
-                PermissionCard(onRequest = { permissionLauncher.launch(permission) })
+                PermissionCard(onRequest = { permissionLauncher.launch(permissions) })
             } else {
                 if (scanning) ProgressBanner(progress)
                 when (tab) {
-                    0 -> GalleryTab(
+                    0 -> ImagesTab(
+                        images = images,
                         observations = observations,
+                        sub = imagesSub,
+                        onSub = { imagesSub = it },
                         selected = selectedCategory,
                         scanning = scanning,
-                        onSelect = vm::selectCategory,
+                        onSelect = { vm.selectCategory(it) },
                         onReanalyze = { vm.startScan(true) },
-                        onOpen = { inspectedUri = it.uri },
+                        onOpen = openMedia,
                         modifier = Modifier.weight(1f)
                     )
-                    else -> ChatTab(
+                    1 -> MediaTab(
+                        kind = MediaKind.VIDEO,
+                        items = videos,
+                        emptyText = "No videos found",
+                        onOpen = openMedia,
+                        modifier = Modifier.weight(1f)
+                    )
+                    2 -> ChatTab(
                         messages = messages,
                         asking = asking,
                         imageCount = observations.size,
                         geminiActive = geminiActive,
                         webSearch = useWeb,
-                        onSend = vm::askAllImages,
+                        onSend = { vm.askAllImages(it) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    3 -> MediaTab(
+                        kind = MediaKind.AUDIO,
+                        items = audios,
+                        emptyText = "No audio files found",
+                        onOpen = openMedia,
+                        modifier = Modifier.weight(1f)
+                    )
+                    else -> MoreTab(
+                        observations = observations,
+                        totalImages = images.size,
+                        apiKey = apiKey,
+                        webSearch = useWeb,
+                        scanning = scanning,
+                        onScan = { vm.startScan(false) },
+                        onReanalyze = { vm.startScan(true) },
+                        onSave = { key, web -> vm.saveSettings(key, web) },
+                        onOpenCategory = { category ->
+                            vm.selectCategory(category)
+                            imagesSub = 2
+                            tab = 0
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -232,110 +276,158 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         }
     }
 
-    if (inspected != null) {
-        InspectorDialog(
-            obs = inspected,
-            onDismiss = { inspectedUri = null },
-            onAsk = { question ->
-                vm.askAboutImage(inspected, question)
-                inspectedUri = null
-                tab = 1
-            }
-        )
-    }
-
-    if (showSettings) {
-        SettingsDialog(
-            initialKey = apiKey,
-            initialWebSearch = useWeb,
-            onDismiss = { showSettings = false },
-            onSave = { key, web ->
-                vm.saveSettings(key, web)
-                showSettings = false
+    val v = viewer
+    if (v != null) {
+        ImageViewer(
+            items = v.items,
+            startIndex = v.index,
+            obsMap = obsMap,
+            onDismiss = { viewer = null },
+            onAsk = { obs, question ->
+                vm.askAboutImage(obs, question)
+                viewer = null
+                tab = 2
             }
         )
     }
 }
 
-// ------------------------------------------------------------------ permission / progress
+private fun openExternal(context: Context, item: MediaItem) {
+    try {
+        val fallback = if (item.kind == MediaKind.VIDEO) "video/*" else "audio/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(item.uri), item.mime.ifBlank { fallback })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        Toast.makeText(context, "No app found to open this file", Toast.LENGTH_SHORT).show()
+    }
+}
+
+// ------------------------------------------------------------------ images tab
 
 @Composable
-private fun PermissionCard(onRequest: () -> Unit) {
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(20.dp)
-        ) {
-            Column(
-                Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    Icons.Default.PhotoLibrary,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(48.dp)
+private fun ImagesTab(
+    images: List<MediaItem>,
+    observations: List<ImageObservation>,
+    sub: Int,
+    onSub: (Int) -> Unit,
+    selected: String?,
+    scanning: Boolean,
+    onSelect: (String?) -> Unit,
+    onReanalyze: () -> Unit,
+    onOpen: (List<MediaItem>, Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    Column(modifier) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear")
+                    }
+                }
+            },
+            placeholder = { Text("Search by AI keyword, text or name") },
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        )
+        if (query.isNotBlank()) {
+            val q = query.trim().lowercase(Locale.ROOT)
+            val results = remember(observations, q) {
+                observations.filter {
+                    it.displayName.lowercase(Locale.ROOT).contains(q) ||
+                        it.rawLabels.contains(q) ||
+                        it.ocrText.lowercase(Locale.ROOT).contains(q) ||
+                        it.category.lowercase(Locale.ROOT).contains(q)
+                }.map { it.toMediaItem() }
+            }
+            Text(
+                "${results.size} results",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+            ThumbGrid(results, onOpen = { onOpen(results, it) })
+        } else {
+            SubTabs(listOf("All", "Folders", "AI Categories"), sub, onSelect = onSub)
+            when (sub) {
+                0 -> if (images.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("No photos found", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    MediaCollection(images, MediaKind.IMAGE, onOpen = { onOpen(images, it) })
+                }
+                1 -> if (images.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("No photos found", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    FolderSection(images, MediaKind.IMAGE, onOpen)
+                }
+                else -> CategoriesView(
+                    observations = observations,
+                    selected = selected,
+                    scanning = scanning,
+                    onSelect = onSelect,
+                    onReanalyze = onReanalyze,
+                    onOpen = onOpen
                 )
-                Text("Gallery access needed", fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                Text(
-                    "SCICC-OMEGA Vision analyzes your photos on this device only. " +
-                        "Images never leave your phone unless you ask a single-image question with a Gemini API key.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Button(onClick = onRequest) { Text("Grant access") }
             }
         }
     }
 }
 
 @Composable
-private fun ProgressBanner(progress: ScanProgress?) {
-    Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-            if (progress == null || progress.total == 0) {
-                Text("Preparing scan\u2026", fontSize = 13.sp)
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            } else {
-                Text(
-                    "Scanning ${progress.current}/${progress.total}  \u2022  ${progress.currentName}",
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { progress.current.toFloat() / progress.total.toFloat() },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
+private fun ThumbGrid(
+    items: List<MediaItem>,
+    onOpen: (Int) -> Unit,
+    captions: Map<String, String> = emptyMap()
+) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        contentPadding = PaddingValues(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(count = items.size, key = { items[it].uri }) { i ->
+            val item = items[i]
+            MediaThumb(item, onClick = { onOpen(i) }, caption = captions[item.uri])
         }
     }
 }
 
-// ------------------------------------------------------------------ gallery tab
-
 @Composable
-private fun GalleryTab(
+private fun CategoriesView(
     observations: List<ImageObservation>,
     selected: String?,
     scanning: Boolean,
     onSelect: (String?) -> Unit,
     onReanalyze: () -> Unit,
-    onOpen: (ImageObservation) -> Unit,
-    modifier: Modifier = Modifier
+    onOpen: (List<MediaItem>, Int) -> Unit
 ) {
     val counts = remember(observations) {
-        observations.flatMap { it.categories() }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
+        observations.flatMap { it.categories() }.groupingBy { it }.eachCount().entries
+            .sortedByDescending { it.value }
     }
     val filtered = remember(observations, selected) {
         if (selected == null) observations else observations.filter { selected in it.categories() }
     }
-
-    Column(modifier) {
+    val items = remember(filtered) { filtered.map { it.toMediaItem() } }
+    val captions = remember(filtered) {
+        filtered.associate { it.uri to it.categories().joinToString(" + ") }
+    }
+    Column(Modifier.fillMaxSize()) {
         LazyRow(
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item {
@@ -345,7 +437,8 @@ private fun GalleryTab(
                     label = { Text("All (${observations.size})") }
                 )
             }
-            items(counts, key = { it.key }) { entry ->
+            items(counts.size, key = { counts[it].key }) { i ->
+                val entry = counts[i]
                 FilterChip(
                     selected = selected == entry.key,
                     onClick = { onSelect(entry.key) },
@@ -367,351 +460,108 @@ private fun GalleryTab(
                 Text("Re-analyze all")
             }
         }
-        if (filtered.isEmpty()) {
+        if (items.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    if (scanning) "Analyzing your gallery\u2026" else "No analyzed images yet. Tap refresh to scan.",
+                    if (scanning) "Analyzing your gallery\u2026" else "No analyzed images yet",
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(filtered, key = { it.uri }) { obs ->
-                    Thumbnail(obs, onClick = { onOpen(obs) })
-                }
-            }
+            ThumbGrid(items, onOpen = { onOpen(items, it) }, captions = captions)
         }
     }
 }
 
+// ------------------------------------------------------------------ more tab
+
 @Composable
-private fun Thumbnail(obs: ImageObservation, onClick: () -> Unit) {
-    val context = LocalContext.current
-    Box(
-        Modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick)
-    ) {
-        AsyncImage(
-            model = ImageRequest.Builder(context).data(obs.uri).size(300).crossfade(true).build(),
-            contentDescription = obs.displayName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
-        )
-        Text(
-            obs.categories().joinToString(" + "),
-            color = MaterialTheme.colorScheme.primary,
-            fontSize = 10.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(4.dp)
-                .background(Color(0xCC0B1120), RoundedCornerShape(6.dp))
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-    }
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        fontWeight = FontWeight.Bold,
+        fontSize = 20.sp,
+        modifier = Modifier.padding(start = 4.dp, top = 12.dp, bottom = 6.dp)
+    )
 }
 
-// ------------------------------------------------------------------ chat tab
-
 @Composable
-private fun ChatTab(
-    messages: List<ChatMessage>,
-    asking: Boolean,
-    imageCount: Int,
-    geminiActive: Boolean,
+private fun MoreTab(
+    observations: List<ImageObservation>,
+    totalImages: Int,
+    apiKey: String,
     webSearch: Boolean,
-    onSend: (String) -> Unit,
+    scanning: Boolean,
+    onScan: () -> Unit,
+    onReanalyze: () -> Unit,
+    onSave: (String, Boolean) -> Unit,
+    onOpenCategory: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var input by rememberSaveable { mutableStateOf("") }
-    val listState = rememberLazyListState()
-    LaunchedEffect(messages) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
-    }
-
-    Column(modifier) {
-        Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    "Scope: All Images ($imageCount)",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f)
-                )
-                Icon(
-                    Icons.Default.Public,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = if (geminiActive && webSearch) MaterialTheme.colorScheme.secondary
-                    else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    when {
-                        !geminiActive -> "Web Search: needs API key"
-                        webSearch -> "Web Search: ON"
-                        else -> "Web Search: OFF"
-                    },
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        if (messages.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    "Ask anything about your whole gallery, e.g. \"How many receipts do I have?\" or \"Find photos of dogs\". " +
-                        "Tap a thumbnail to ask about a single image.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(messages, key = { it.id }) { MessageBubble(it) }
-            }
-        }
-
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Ask about all images\u2026") },
-                maxLines = 4
-            )
-            IconButton(
-                onClick = {
-                    onSend(input)
-                    input = ""
-                },
-                enabled = input.isNotBlank() && !asking
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.Send,
-                    contentDescription = "Send",
-                    tint = MaterialTheme.colorScheme.primary
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MessageBubble(message: ChatMessage) {
-    val uriHandler = LocalUriHandler.current
-    val align = if (message.fromUser) Alignment.End else Alignment.Start
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = align) {
-        Surface(
-            color = if (message.fromUser) MaterialTheme.colorScheme.primaryContainer
-            else MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.widthIn(max = 320.dp)
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "Scope: ${message.scope}",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (message.pending) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text("Thinking\u2026")
-                    }
-                } else {
-                    SelectionContainer { Text(message.text) }
-                }
-                if (!message.fromUser && message.webSearch && !message.pending) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Public,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.size(4.dp))
-                        Text("Web Search", fontSize = 11.sp, color = MaterialTheme.colorScheme.secondary)
-                    }
-                }
-                if (message.sources.isNotEmpty()) {
-                    Text("Sources", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    message.sources.forEach { source ->
-                        Text(
-                            "\u2022 ${source.title}",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            textDecoration = TextDecoration.Underline,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable {
-                                try {
-                                    uriHandler.openUri(source.url)
-                                } catch (e: Exception) {
-                                    // no browser available
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ------------------------------------------------------------------ dialogs
-
-@Composable
-private fun InspectorDialog(
-    obs: ImageObservation,
-    onDismiss: () -> Unit,
-    onAsk: (String) -> Unit
-) {
-    val context = LocalContext.current
-    var question by rememberSaveable(obs.uri) { mutableStateOf("") }
-    val labels = remember(obs) { obs.labelList() }
-    val date = remember(obs) {
-        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(obs.dateAddedSec * 1000))
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.9f)
-        ) {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        obs.displayName,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close")
-                    }
-                }
-                AsyncImage(
-                    model = ImageRequest.Builder(context).data(obs.uri).crossfade(true).build(),
-                    contentDescription = obs.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(260.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black)
-                )
-                InfoRow("Categories", obs.categories().joinToString(", "), highlight = true)
-                InfoRow("Folder", obs.bucketName.ifBlank { "-" })
-                InfoRow("Resolution", "${obs.width} x ${obs.height}")
-                InfoRow("Added", date)
-
-                Text("ML Kit labels", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
-                if (labels.isEmpty()) {
-                    Text(
-                        "No labels above 55% confidence",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 13.sp
-                    )
-                } else {
-                    labels.forEach { Text("\u2022 $it", fontSize = 13.sp) }
-                }
-
-                Text("Extracted text (OCR)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
-                if (obs.ocrText.isBlank()) {
-                    Text(
-                        "No text detected",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 13.sp
-                    )
-                } else {
-                    SelectionContainer { Text(obs.ocrText, fontSize = 13.sp) }
-                }
-
-                Text("Ask AI about this image", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                OutlinedTextField(
-                    value = question,
-                    onValueChange = { question = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("e.g. What is shown here?") },
-                    maxLines = 4
-                )
-                Button(
-                    onClick = { onAsk(question) },
-                    enabled = question.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Ask")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun InfoRow(label: String, value: String, highlight: Boolean = false) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("$label:", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-        Text(
-            value,
-            fontSize = 13.sp,
-            fontWeight = if (highlight) FontWeight.Bold else FontWeight.Normal,
-            color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-        )
-    }
-}
-
-@Composable
-private fun SettingsDialog(
-    initialKey: String,
-    initialWebSearch: Boolean,
-    onDismiss: () -> Unit,
-    onSave: (String, Boolean) -> Unit
-) {
-    var key by remember { mutableStateOf(initialKey) }
-    var web by remember { mutableStateOf(initialWebSearch) }
+    var key by remember(apiKey) { mutableStateOf(apiKey) }
+    var web by remember(webSearch) { mutableStateOf(webSearch) }
     var visible by remember { mutableStateOf(false) }
+    val counts = remember(observations) {
+        observations.flatMap { it.categories() }.groupingBy { it }.eachCount().entries
+            .sortedByDescending { it.value }
+    }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("Settings") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)
+    ) {
+        Text("More", fontWeight = FontWeight.Bold, fontSize = 26.sp)
+
+        SectionTitle("Analysis")
+        Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("${observations.size} of $totalImages photos analysed")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onScan, enabled = !scanning) { Text("Scan new photos") }
+                    OutlinedButton(onClick = onReanalyze, enabled = !scanning) { Text("Re-analyze all") }
+                }
+            }
+        }
+
+        SectionTitle("Analysed image categories")
+        Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.fillMaxWidth()) {
+                if (counts.isEmpty()) {
+                    Text(
+                        "No analysed images yet",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+                counts.forEach { entry ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenCategory(entry.key) }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(entry.key, modifier = Modifier.weight(1f))
+                        Text(
+                            entry.value.toString(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Icon(
+                            Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        SectionTitle("Gemini AI")
+        Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = key,
                     onValueChange = { key = it },
@@ -742,9 +592,231 @@ private fun SettingsDialog(
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Button(onClick = { onSave(key, web) }) { Text("Save") }
             }
-        },
-        confirmButton = { TextButton(onClick = { onSave(key, web) }) { Text("Save") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
+        }
+
+        SectionTitle("About")
+        Text(
+            "SCICC-OMEGA Vision 1.1.0\nPhotos are analysed on this device only.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.size(24.dp))
+    }
+}
+
+// ------------------------------------------------------------------ full-screen viewer
+
+@Composable
+private fun ImageViewer(
+    items: List<MediaItem>,
+    startIndex: Int,
+    obsMap: Map<String, ImageObservation>,
+    onDismiss: () -> Unit,
+    onAsk: (ImageObservation, String) -> Unit
+) {
+    val pager = rememberPagerState(initialPage = startIndex.coerceIn(0, items.lastIndex)) { items.size }
+    var showInfo by remember { mutableStateOf(false) }
+    val current = items.getOrNull(pager.currentPage)
+    val obs = current?.let { obsMap[it.uri] }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
+                ZoomableImage(items[page])
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .background(Color(0x66000000))
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                }
+                Text(
+                    "${pager.currentPage + 1} / ${items.size}",
+                    color = Color.White,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = { showInfo = !showInfo }) {
+                    Icon(
+                        Icons.Default.Info,
+                        contentDescription = "Info",
+                        tint = if (showInfo) MaterialTheme.colorScheme.primary else Color.White
+                    )
+                }
+            }
+            if (current != null) {
+                if (showInfo) {
+                    InfoPanel(
+                        item = current,
+                        obs = obs,
+                        onAsk = onAsk,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                } else {
+                    val cats = obs?.categories()?.joinToString(" + ")
+                    Text(
+                        cats ?: "Not analysed yet",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(12.dp)
+                            .background(Color(0xAA000000), RoundedCornerShape(12.dp))
+                            .clickable { showInfo = true }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoPanel(
+    item: MediaItem,
+    obs: ImageObservation?,
+    onAsk: (ImageObservation, String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var question by rememberSaveable(item.uri) { mutableStateOf("") }
+    val date = remember(item) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.dateSec * 1000L))
+    }
+    val all = remember(obs) { obs?.labelList() ?: emptyList() }
+    val keywords = all.filter { !it.startsWith("Why: ") }
+    val reasons = all.filter { it.startsWith("Why: ") }.map { it.removePrefix("Why: ") }
+
+    Surface(
+        color = Color(0xEE0B1120),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        modifier = modifier.fillMaxWidth().heightIn(max = 460.dp)
+    ) {
+        Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(item.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            InfoRow("Folder", item.bucket.ifBlank { "-" })
+            InfoRow("Date", date)
+            if (obs == null) {
+                Text(
+                    "This photo has not been analysed yet. Use More > Scan new photos.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp
+                )
+            } else {
+                InfoRow("Categories", obs.categories().joinToString(", "), highlight = true)
+                InfoRow("Resolution", "${obs.width} x ${obs.height}")
+
+                Text("AI keywords", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                if (keywords.isEmpty()) {
+                    Text("No keywords above the confidence threshold", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                } else {
+                    keywords.forEach { Text("\u2022 $it", fontSize = 13.sp) }
+                }
+
+                if (reasons.isNotEmpty()) {
+                    Text("Why this category", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                    reasons.forEach { Text("\u2022 $it", fontSize = 13.sp) }
+                }
+
+                Text("Extracted text (OCR)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                if (obs.ocrText.isBlank()) {
+                    Text("No text detected", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                } else {
+                    SelectionContainer { Text(obs.ocrText, fontSize = 13.sp) }
+                }
+
+                Text("Ask AI about this image", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                OutlinedTextField(
+                    value = question,
+                    onValueChange = { question = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("e.g. What is shown here?") },
+                    maxLines = 3
+                )
+                Button(
+                    onClick = { onAsk(obs, question) },
+                    enabled = question.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Ask")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomableImage(item: MediaItem) {
+    val context = LocalContext.current
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = {
+                    if (scale > 1f) {
+                        scale = 1f
+                        offset = Offset.Zero
+                    } else {
+                        scale = 2.5f
+                    }
+                })
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val zoom = event.calculateZoom()
+                        val pan = event.calculatePan()
+                        if (event.changes.size > 1 || scale > 1f) {
+                            val newScale = (scale * zoom).coerceIn(1f, 5f)
+                            val maxX = size.width * (newScale - 1f) / 2f
+                            val maxY = size.height * (newScale - 1f) / 2f
+                            offset = if (newScale > 1f) {
+                                Offset(
+                                    (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                    (offset.y + pan.y).coerceIn(-maxY, maxY)
+                                )
+                            } else {
+                                Offset.Zero
+                            }
+                            scale = newScale
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+    ) {
+        AsyncImage(
+            model = ImageRequest.Builder(context).data(item.uri).crossfade(true).build(),
+            contentDescription = item.name,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y
+                )
+        )
+    }
 }
