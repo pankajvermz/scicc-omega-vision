@@ -13,11 +13,11 @@ private val Context.settingsDataStore by preferencesDataStore(name = "scicc_sett
 class SettingsStore(context: Context) {
     private val store = context.applicationContext.settingsDataStore
 
-    val apiKey: Flow<String> = store.data.map { it[KEY_API] ?: "" }
+    val apiKey: Flow<String> = store.data.map { SecretBox.decrypt(it[KEY_API] ?: "") }
     val useWebSearch: Flow<Boolean> = store.data.map { it[KEY_WEB] ?: true }
 
     suspend fun setApiKey(value: String) {
-        store.edit { it[KEY_API] = value }
+        store.edit { it[KEY_API] = SecretBox.encrypt(value) }
     }
 
     suspend fun setUseWebSearch(value: Boolean) {

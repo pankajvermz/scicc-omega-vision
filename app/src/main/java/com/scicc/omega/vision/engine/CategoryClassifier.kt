@@ -3,121 +3,110 @@ package com.scicc.omega.vision.engine
 import java.util.Locale
 
 /**
- * Weighted keyword + folder + OCR + face-count classifier. Fully offline.
- * An image can belong to several categories (best match first).
+ * Offline classifier. Every photo gets exactly ONE category, backed by real evidence.
+ * Specific categories (Dogs, Cars, Flowers...) are produced when a strong subject label exists;
+ * CategoryOrganizer later folds categories with too few photos into their parent or Uncategorized.
  */
 object CategoryClassifier {
-    const val DOCUMENTS = "Documents & Receipts"
-    const val SCREENSHOTS = "Screenshots & Docs"
-    const val PEOPLE = "People & Portraits"
+    const val DOCUMENTS = "Documents"
+    const val RECEIPTS = "Receipts & Bills"
+    const val SCREENSHOTS = "Screenshots"
+    const val PEOPLE = "Selfies & Portraits"
     const val GROUPS = "Group Photos"
     const val NATURE = "Nature & Outdoors"
     const val FOOD = "Food & Drink"
     const val VEHICLES = "Vehicles & Transport"
-    const val TECH = "Tech & Screens"
+    const val TECH = "Tech & Gadgets"
     const val ANIMALS = "Animals & Pets"
     const val PLACES = "Places & Buildings"
     const val UNCATEGORIZED = "Uncategorized"
 
-    val ALL = listOf(
-        DOCUMENTS, SCREENSHOTS, PEOPLE, GROUPS, NATURE, FOOD,
-        VEHICLES, TECH, ANIMALS, PLACES, UNCATEGORIZED
-    )
-
     private class Rule(val category: String, val weight: Float, val keywords: Set<String>)
 
     private val rules = listOf(
-        Rule(
-            DOCUMENTS, 1.2f,
-            setOf(
-                "document", "paper", "receipt", "invoice", "handwriting", "font", "text",
-                "letter", "form", "certificate", "newspaper", "magazine", "poster",
-                "whiteboard", "book", "notebook", "menu"
-            )
-        ),
-        Rule(
-            SCREENSHOTS, 1.2f,
-            setOf(
-                "screenshot", "user interface", "web page", "website", "web browser",
-                "icon", "software", "multimedia"
-            )
-        ),
-        Rule(
-            PEOPLE, 1.2f,
-            setOf(
-                "person", "people", "face", "selfie", "smile", "portrait", "man", "woman",
-                "boy", "girl", "child", "baby", "crowd", "hair", "beard", "human", "skin",
-                "eyebrow", "forehead", "cheek", "lip", "wedding", "bride", "fashion",
-                "dress", "suit", "toddler", "friendship", "team", "hand", "finger"
-            )
-        ),
-        Rule(
-            NATURE, 1.0f,
-            setOf(
-                "sky", "cloud", "mountain", "tree", "flower", "plant", "forest", "lake",
-                "river", "sea", "beach", "ocean", "sunset", "sunrise", "grass", "landscape",
-                "garden", "leaf", "waterfall", "snow", "sand", "field", "hill", "rock",
-                "nature", "sunlight", "horizon", "wave", "petal", "sun", "moon", "valley"
-            )
-        ),
-        Rule(
-            FOOD, 1.1f,
-            setOf(
-                "food", "dish", "meal", "cuisine", "drink", "beverage", "coffee", "tea",
-                "fruit", "vegetable", "pizza", "cake", "dessert", "bread", "breakfast",
-                "lunch", "dinner", "salad", "burger", "snack", "chocolate", "cooking",
-                "recipe", "ingredient", "juice", "wine", "beer", "cocktail", "tableware",
-                "plate", "bowl", "cup"
-            )
-        ),
-        Rule(
-            VEHICLES, 1.1f,
-            setOf(
-                "car", "vehicle", "truck", "bus", "motorcycle", "bicycle", "bike", "train",
-                "airplane", "aircraft", "boat", "ship", "wheel", "tire", "road", "taxi",
-                "automotive", "scooter", "helicopter", "transport", "motor vehicle",
-                "auto part", "van", "jeep"
-            )
-        ),
-        Rule(
-            TECH, 1.0f,
-            setOf(
-                "computer", "laptop", "monitor", "television", "phone", "mobile phone",
-                "electronics", "gadget", "keyboard", "display", "tablet", "screen",
-                "circuit", "technology", "camera", "headphones", "console", "cable", "robot"
-            )
-        ),
-        Rule(
-            ANIMALS, 1.2f,
-            setOf(
-                "dog", "cat", "bird", "animal", "pet", "horse", "fish", "cow", "puppy",
-                "kitten", "wildlife", "insect", "butterfly", "reptile", "rabbit", "elephant",
-                "lion", "tiger", "deer", "mammal", "fur", "snake", "duck", "monkey", "bear"
-            )
-        ),
-        Rule(
-            PLACES, 1.0f,
-            setOf(
-                "building", "architecture", "city", "house", "tower", "bridge", "skyscraper",
-                "church", "temple", "street", "monument", "landmark", "castle", "facade",
-                "window", "urban", "room", "interior", "apartment", "hotel", "mosque",
-                "palace", "town", "skyline", "door", "furniture"
-            )
-        )
+        Rule(DOCUMENTS, 1.2f, setOf("document", "paper", "handwriting", "font", "text", "letter", "form",
+            "certificate", "newspaper", "magazine", "poster", "whiteboard", "book", "notebook", "menu")),
+        Rule(RECEIPTS, 1.3f, setOf("receipt", "invoice", "bill", "ticket")),
+        Rule(SCREENSHOTS, 1.2f, setOf("screenshot", "user interface", "web page", "website", "web browser",
+            "icon", "software", "multimedia")),
+        Rule(PEOPLE, 1.0f, setOf("person", "people", "face", "selfie", "smile", "portrait", "man", "woman",
+            "boy", "girl", "child", "baby", "crowd", "hair", "beard", "human", "skin", "eyebrow", "forehead",
+            "cheek", "lip", "wedding", "bride", "fashion", "dress", "suit", "toddler", "friendship", "team",
+            "hand", "finger")),
+        Rule(NATURE, 1.0f, setOf("sky", "cloud", "mountain", "tree", "flower", "plant", "forest", "lake",
+            "river", "sea", "beach", "ocean", "sunset", "sunrise", "grass", "landscape", "garden", "leaf",
+            "waterfall", "snow", "sand", "field", "hill", "rock", "nature", "sunlight", "horizon", "wave",
+            "petal", "sun", "moon", "valley")),
+        Rule(FOOD, 1.1f, setOf("food", "dish", "meal", "cuisine", "drink", "beverage", "coffee", "tea", "fruit",
+            "vegetable", "pizza", "cake", "dessert", "bread", "breakfast", "lunch", "dinner", "salad", "burger",
+            "snack", "chocolate", "cooking", "recipe", "ingredient", "juice", "wine", "beer", "cocktail",
+            "tableware", "plate", "bowl", "cup")),
+        Rule(VEHICLES, 1.1f, setOf("car", "vehicle", "truck", "bus", "motorcycle", "bicycle", "bike", "train",
+            "airplane", "aircraft", "boat", "ship", "wheel", "tire", "road", "taxi", "automotive", "scooter",
+            "helicopter", "transport", "motor vehicle", "auto part", "van", "jeep")),
+        Rule(TECH, 1.0f, setOf("computer", "laptop", "monitor", "television", "phone", "mobile phone",
+            "electronics", "gadget", "keyboard", "display", "tablet", "screen", "circuit", "technology",
+            "camera", "headphones", "console", "cable", "robot")),
+        Rule(ANIMALS, 1.2f, setOf("dog", "cat", "bird", "animal", "pet", "horse", "fish", "cow", "puppy",
+            "kitten", "wildlife", "insect", "butterfly", "reptile", "rabbit", "elephant", "lion", "tiger",
+            "deer", "mammal", "fur", "snake", "duck", "monkey", "bear")),
+        Rule(PLACES, 1.0f, setOf("building", "architecture", "city", "house", "tower", "bridge", "skyscraper",
+            "church", "temple", "street", "monument", "landmark", "castle", "facade", "window", "urban", "room",
+            "interior", "apartment", "hotel", "mosque", "palace", "town", "skyline", "door", "furniture"))
     )
 
     private val weakKeywords = setOf(
-        "text", "font", "screen", "icon", "room", "window", "sky", "road", "form",
-        "display", "camera", "sun", "team", "cup", "door", "suit", "dress", "software",
-        "hand", "finger", "skin", "fur", "mammal", "wildlife", "furniture", "paper"
+        "text", "font", "screen", "icon", "room", "window", "sky", "road", "form", "display", "camera",
+        "sun", "team", "cup", "door", "suit", "dress", "software", "hand", "finger", "skin", "fur",
+        "mammal", "wildlife", "furniture", "paper", "multimedia", "ticket", "bill"
     )
 
-    /** Only these labels can put a photo into Animals & Pets (generic ones like Fur/Mammal cannot). */
+    /** Only these labels can put a photo into Animals & Pets. */
     private val strongAnimals = setOf(
-        "dog", "cat", "bird", "animal", "pet", "horse", "fish", "cow", "puppy", "kitten",
-        "insect", "butterfly", "reptile", "rabbit", "elephant", "lion", "tiger", "deer",
-        "snake", "duck", "monkey", "bear"
+        "dog", "cat", "bird", "animal", "pet", "horse", "fish", "cow", "puppy", "kitten", "insect",
+        "butterfly", "reptile", "rabbit", "elephant", "lion", "tiger", "deer", "snake", "duck", "monkey", "bear"
     )
+
+    private val minConfidence = mapOf(ANIMALS to 0.7f, VEHICLES to 0.7f)
+    private const val DEFAULT_CONFIDENCE = 0.6f
+
+    // --- specific (dynamic) categories -------------------------------------------------------
+    private val specific = HashMap<String, Pair<String, String>>() // keyword -> (name, parent)
+    private val parents = HashMap<String, String>() // name -> parent
+
+    private fun spec(parent: String, name: String, vararg words: String) {
+        parents[name] = parent
+        words.forEach { specific[it] = name to parent }
+    }
+
+    init {
+        spec(ANIMALS, "Dogs", "dog", "puppy")
+        spec(ANIMALS, "Cats", "cat", "kitten")
+        spec(ANIMALS, "Birds", "bird", "duck")
+        spec(ANIMALS, "Horses", "horse")
+        spec(ANIMALS, "Fish", "fish")
+        spec(ANIMALS, "Insects", "insect", "butterfly")
+        spec(VEHICLES, "Cars", "car", "taxi", "jeep", "van", "automotive", "motor vehicle", "auto part")
+        spec(VEHICLES, "Bikes & Motorcycles", "motorcycle", "bicycle", "bike", "scooter")
+        spec(VEHICLES, "Trains & Planes", "train", "airplane", "aircraft", "helicopter")
+        spec(VEHICLES, "Boats", "boat", "ship")
+        spec(NATURE, "Flowers", "flower", "petal")
+        spec(NATURE, "Beach & Sea", "beach", "sea", "ocean", "wave", "sand")
+        spec(NATURE, "Mountains & Snow", "mountain", "hill", "valley", "snow")
+        spec(NATURE, "Sunsets", "sunset", "sunrise")
+        spec(NATURE, "Trees & Gardens", "tree", "garden", "forest", "grass", "leaf")
+        spec(FOOD, "Desserts & Sweets", "cake", "dessert", "chocolate")
+        spec(FOOD, "Drinks", "coffee", "tea", "drink", "beverage", "juice", "wine", "beer", "cocktail")
+        spec(FOOD, "Meals", "pizza", "burger", "salad", "breakfast", "lunch", "dinner", "meal")
+        spec(PLACES, "Buildings & Landmarks", "building", "architecture", "skyscraper", "tower", "castle",
+            "church", "temple", "mosque", "palace", "monument", "landmark")
+        spec(PLACES, "Interiors", "interior", "apartment", "hotel")
+        spec(TECH, "Computers", "computer", "laptop", "keyboard", "monitor")
+        spec(TECH, "Phones & Tablets", "phone", "mobile phone", "tablet", "headphones")
+    }
+
+    /** Parent broad category of a specific one (e.g. Dogs -> Animals & Pets), or null. */
+    fun parentOf(category: String): String? = parents[category]
 
     private val receiptWords = setOf(
         "total", "invoice", "receipt", "amount", "tax", "gst", "subtotal", "cash",
@@ -132,8 +121,6 @@ object CategoryClassifier {
 
     class Result(val categories: List<String>, val reasons: List<String>)
 
-    private const val STRONG_CONFIDENCE = 0.6f
-
     fun classify(
         labels: List<Pair<String, Float>>,
         ocrText: String,
@@ -142,11 +129,6 @@ object CategoryClassifier {
         faceCount: Int = 0
     ): List<String> = classifyDetailed(labels, ocrText, bucketName, displayName, faceCount).categories
 
-    /**
-     * Every category must be backed by evidence: a strong (non-generic) AI keyword at
-     * 60% confidence or more, a detected face, OCR text, or the folder / file name.
-     * Generic keywords (hand, skin, text, screen...) alone never create a category.
-     */
     fun classifyDetailed(
         labels: List<Pair<String, Float>>,
         ocrText: String,
@@ -166,13 +148,14 @@ object CategoryClassifier {
             signals.getOrPut(category) { mutableListOf() }.add(text)
         }
 
-        // 1. AI keywords (ML Kit labels), best 8 only
-        for ((label, confidence) in labels.sortedByDescending { it.second }.take(8)) {
+        val sorted = labels.sortedByDescending { it.second }.take(8)
+        for ((label, confidence) in sorted) {
             val lower = label.lowercase(Locale.ROOT)
             val words = lower.split(splitter).filter { it.isNotEmpty() }.toSet()
             for (rule in rules) {
                 val strongKeyword = rule.keywords.firstOrNull {
-                    it !in weakKeywords && matches(lower, words, it)
+                    it !in weakKeywords && matches(lower, words, it) &&
+                        (rule.category != ANIMALS || it in strongAnimals)
                 }
                 val keyword = strongKeyword ?: rule.keywords.firstOrNull { matches(lower, words, it) }
                     ?: continue
@@ -186,69 +169,80 @@ object CategoryClassifier {
             }
         }
 
-        // 2. Faces
-        if (faceCount > 0) {
-            signal(PEOPLE, "$faceCount face(s) detected", 5f + minOf(faceCount, 6) * 0.8f)
-            if (faceCount >= 3) signal(GROUPS, "$faceCount faces in one photo", 4f)
+        // Faces: 3+ faces = group photo, 1-2 faces = selfie / portrait. People always beat animals/vehicles.
+        if (faceCount >= 3) {
+            signal(GROUPS, "$faceCount faces in one photo", 8f + minOf(faceCount, 8) * 0.5f)
+        } else if (faceCount > 0) {
+            signal(PEOPLE, "$faceCount face(s) detected", 5f + faceCount * 0.8f)
         }
 
-        // 3. Folder and file name hints
         val bucket = bucketName.lowercase(Locale.ROOT)
         val name = displayName.lowercase(Locale.ROOT)
         val screenshotContext = bucket.contains("screenshot") ||
             name.contains("screenshot") || name.contains("screen_shot") || name.contains("screen shot")
-        if (screenshotContext) signal(SCREENSHOTS, "screenshot folder / file name", 4f)
-        if (listOf("document", "scan", "receipt", "pdf", "invoice").any { bucket.contains(it) }) {
+        if (screenshotContext) signal(SCREENSHOTS, "screenshot folder / file name", 5f)
+        if (listOf("document", "scan", "pdf").any { bucket.contains(it) }) {
             signal(DOCUMENTS, "document-like folder name", 3f)
         }
-        if (listOf("receipt", "invoice", "scan", "bill").any { name.contains(it) }) {
-            signal(DOCUMENTS, "document-like file name", 3f)
+        if (listOf("receipt", "invoice", "bill").any { bucket.contains(it) || name.contains(it) }) {
+            signal(RECEIPTS, "receipt-like folder / file name", 3.5f)
         }
+        if (name.contains("scan")) signal(DOCUMENTS, "scan file name", 2.5f)
         if (bucket.contains("selfie") || name.contains("selfie") || name.contains("portrait")) {
             signal(PEOPLE, "selfie / portrait name", 3f)
         }
 
-        // 4. OCR text
         val ocrWords = ocrText.lines().flatMap { it.split(' ') }.filter { it.isNotBlank() }
         val wordCount = ocrWords.size
         val receiptHits = ocrWords.count {
             it.lowercase(Locale.ROOT).trim(':', '.', ',', ';') in receiptWords
         }
-        if (receiptHits >= 2) {
-            signal(DOCUMENTS, "receipt words in text", 2.5f + minOf(receiptHits, 6) * 0.3f)
+        if (receiptHits >= 2 && !screenshotContext) {
+            signal(RECEIPTS, "receipt words in text", 4f + minOf(receiptHits, 6) * 0.3f)
         }
         when {
             wordCount >= 60 -> {
-                signal(DOCUMENTS, "$wordCount words of text", 3f)
                 if (screenshotContext) signal(SCREENSHOTS, "text on screenshot", 2f)
+                else signal(DOCUMENTS, "$wordCount words of text", 3f)
             }
             wordCount >= 20 -> {
                 if (screenshotContext) signal(SCREENSHOTS, "$wordCount words on screenshot", 2.5f)
                 else signal(DOCUMENTS, "$wordCount words of text", 1.5f)
             }
-            wordCount >= 8 && screenshotContext -> signal(SCREENSHOTS, "text on screenshot", 1f)
         }
 
-        // Gate: a category needs real evidence, not just generic keywords.
+        // Gate: real evidence needed. Animals / vehicles need higher confidence, and lose to faces.
         val allowed = scores.entries.filter { (category, value) ->
-            value >= 1.2f &&
-                ((strongConfidence[category] ?: 0f) >= STRONG_CONFIDENCE || signals.containsKey(category))
+            val need = minConfidence[category] ?: DEFAULT_CONFIDENCE
+            var ok = value >= 1.2f &&
+                ((strongConfidence[category] ?: 0f) >= need || signals.containsKey(category))
+            if (ok && faceCount > 0 && (category == ANIMALS || category == VEHICLES)) {
+                ok = (strongConfidence[category] ?: 0f) >= 0.9f
+            }
+            ok
         }.sortedByDescending { it.value }
 
         if (allowed.isEmpty()) {
-            return Result(listOf(UNCATEGORIZED), listOf("$UNCATEGORIZED: no confident keyword matched"))
+            return Result(listOf(UNCATEGORIZED), listOf("$UNCATEGORIZED: no confident evidence"))
         }
-        val top = allowed.first().value
-        val chosen = allowed
-            .filterIndexed { index, e -> index == 0 || e.value >= maxOf(1.8f, top * 0.4f) }
-            .take(3)
-            .map { it.key }
-        val reasons = chosen.map { category ->
-            val parts = ArrayList<String>()
-            evidence[category]?.distinct()?.let { if (it.isNotEmpty()) parts.add("keywords " + it.joinToString(", ")) }
-            signals[category]?.distinct()?.let { parts.addAll(it) }
-            "$category <- " + parts.joinToString("; ")
+        val primary = allowed.first().key
+
+        // Refine into a specific category when a strong subject label exists.
+        var finalName = primary
+        for ((label, confidence) in sorted) {
+            if (confidence < 0.6f) continue
+            val lower = label.lowercase(Locale.ROOT)
+            val words = lower.split(splitter).filter { it.isNotEmpty() }.toSet()
+            val hit = specific.entries.firstOrNull { (k, v) -> v.second == primary && matches(lower, words, k) }
+            if (hit != null) {
+                finalName = hit.value.first
+                break
+            }
         }
-        return Result(chosen, reasons)
+
+        val parts = ArrayList<String>()
+        evidence[primary]?.distinct()?.let { if (it.isNotEmpty()) parts.add("keywords " + it.joinToString(", ")) }
+        signals[primary]?.distinct()?.let { parts.addAll(it) }
+        return Result(listOf(finalName), listOf("$finalName <- " + parts.joinToString("; ")))
     }
 }

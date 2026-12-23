@@ -24,6 +24,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import com.scicc.omega.vision.data.CategoryRules
+import com.scicc.omega.vision.data.CategoryRulesStore
+import com.scicc.omega.vision.data.KeywordRule
+import com.scicc.omega.vision.engine.CategoryCommand
+import com.scicc.omega.vision.engine.CategoryCommands
+import com.scicc.omega.vision.engine.CategoryOrganizer
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -45,8 +53,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val analyzer = GalleryAnalyzer(application, dao)
     private val gemini = GeminiApiClient(application)
 
-    val observations: StateFlow<List<ImageObservation>> =
+    private val rulesStore = CategoryRulesStore(application)
+
+    private val rawObservations: StateFlow<List<ImageObservation>> =
         dao.observeAll().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Analysis results after user corrections and small-category clean-up. */
+    val observations: StateFlow<List<ImageObservation>> =
+        combine(rawObservations, rulesStore.rules) { raw, rules -> CategoryOrganizer.organize(raw, rules) }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val apiKey: StateFlow<String> =
         settings.apiKey.stateIn(viewModelScope, SharingStarted.Eagerly, "")
@@ -107,7 +123,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _scanning.value = true
             loadMedia()
             try {
-                val n = analyzer.scan(forceReanalyze) { _progress.value = it }
+                val prefs = getApplication<Application>()
+                    .getSharedPreferences("classifier", android.content.Context.MODE_PRIVATE)
+                val migrate = !prefs.getBoolean("v4_done", false)
+                val n = analyzer.scan(forceReanalyze || migrate) { _progress.value = it }
+                prefs.edit().putBoolean("v4_done", true).apply()
                 _status.value = if (n == 0) "Gallery is up to date" else "Analyzed $n image(s)"
             } catch (e: CancellationException) {
                 throw e
@@ -131,13 +151,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val q = question.trim()
         if (q.isEmpty() || _asking.value) return
         val scope = "All Images (${observations.value.size})"
-        runAsk(q, scope) { key, web -> gemini.askAboutAll(key, web, q, dao.getAll()) }
+        if (handleCommand(q, scope, null)) return
+        runAsk(q, scope) { key, web -> gemini.askAboutAll(key, web, q, observations.value) }
     }
 
     fun askAboutImage(obs: ImageObservation, question: String) {
         val q = question.trim()
         if (q.isEmpty() || _asking.value) return
+        if (handleCommand(q, obs.displayName, obs.uri)) return
         runAsk(q, obs.displayName) { key, web -> gemini.askAboutImage(key, web, q, obs) }
+    }
+
+    private fun postLocal(question: String, scope: String, answer: String) {
+        val userId = nextId++
+        val botId = nextId++
+        _messages.update {
+            it + ChatMessage(userId, true, question, scope) +
+                ChatMessage(botId, false, answer, scope, offline = true)
+        }
+    }
+
+    /** Category-editing requests ("move dog photos to Pets") are handled on the device. */
+    private fun handleCommand(question: String, scope: String, currentUri: String?): Boolean {
+        val existing = observations.value.flatMap { it.categories() }.distinct()
+        val cmd = CategoryCommands.parse(question, existing) ?: return false
+        val reply: String = when (cmd) {
+            is CategoryCommand.MoveKeyword -> {
+                rulesStore.update { r ->
+                    r.copy(keywordRules = r.keywordRules + cmd.keywords.map { KeywordRule(it, cmd.category) })
+                }
+                val n = CategoryOrganizer.organize(rawObservations.value, rulesStore.rules.value)
+                    .count { it.category == cmd.category }
+                "Done. Photos matching ${cmd.keywords.joinToString(", ") { "\"$it\"" }} now go to " +
+                    "\"${cmd.category}\" ($n photo(s) in it now). New photos follow this rule too. " +
+                    "Say \"undo category changes\" to revert."
+            }
+            is CategoryCommand.MoveCategory -> {
+                rulesStore.update { r -> r.copy(renames = r.renames + (cmd.from to cmd.to)) }
+                val n = CategoryOrganizer.organize(rawObservations.value, rulesStore.rules.value)
+                    .count { it.category == cmd.to }
+                "Done. \"${cmd.from}\" is now \"${cmd.to}\" ($n photo(s))."
+            }
+            is CategoryCommand.MoveThis -> {
+                if (currentUri == null) {
+                    "Open a photo first, then tell me where it belongs (for example: move this to Family)."
+                } else {
+                    rulesStore.update { r -> r.copy(overrides = r.overrides + (currentUri to cmd.category)) }
+                    "Done. This photo is now in \"${cmd.category}\"."
+                }
+            }
+            CategoryCommand.Reset -> {
+                rulesStore.update { CategoryRules() }
+                "All your category changes were removed. Categories are back to the automatic ones."
+            }
+            CategoryCommand.ShowRules -> {
+                val r = rulesStore.rules.value
+                if (r.isEmpty()) "You have no category changes yet."
+                else buildString {
+                    r.keywordRules.forEach { append("- \"${it.keyword}\" -> ${it.category}\n") }
+                    r.renames.forEach { append("- category ${it.key} -> ${it.value}\n") }
+                    if (r.overrides.isNotEmpty()) append("- ${r.overrides.size} photo(s) moved one by one\n")
+                }.trim()
+            }
+        }
+        postLocal(question, scope, reply)
+        return true
     }
 
     private fun runAsk(
