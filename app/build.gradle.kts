@@ -5,6 +5,8 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val ciRunNumber: Int = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toIntOrNull() ?: 0
+
 android {
     namespace = "com.scicc.omega.vision"
     compileSdk = 35
@@ -13,8 +15,11 @@ android {
         applicationId = "com.scicc.omega.vision"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = maxOf(2, ciRunNumber)
+        versionName = "1.3.0"
+
+        // CI run number = release tag build-N; the in-app update check compares against it.
+        buildConfigField("int", "BUILD_NUMBER", ciRunNumber.toString())
 
         // Real phones are ARM; dropping x86/x86_64 roughly halves the APK size.
         ndk {
@@ -44,6 +49,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

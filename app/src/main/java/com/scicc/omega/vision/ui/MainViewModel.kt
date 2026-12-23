@@ -3,18 +3,24 @@ package com.scicc.omega.vision.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scicc.omega.vision.BuildConfig
+import com.scicc.omega.vision.data.AiCategoryStore
 import com.scicc.omega.vision.data.AppDatabase
 import com.scicc.omega.vision.data.ImageObservation
 import com.scicc.omega.vision.data.MediaItem
 import com.scicc.omega.vision.data.MediaKind
 import com.scicc.omega.vision.data.MediaRepository
+import com.scicc.omega.vision.data.RemoteRulesStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.scicc.omega.vision.data.SettingsStore
 import com.scicc.omega.vision.engine.AiAnswer
 import com.scicc.omega.vision.engine.GalleryAnalyzer
 import com.scicc.omega.vision.engine.GeminiApiClient
+import com.scicc.omega.vision.engine.OnlineCategorizer
 import com.scicc.omega.vision.engine.ScanProgress
+import com.scicc.omega.vision.engine.UpdateChecker
+import com.scicc.omega.vision.engine.UpdateInfo
 import com.scicc.omega.vision.engine.WebSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -29,6 +35,7 @@ import kotlinx.coroutines.flow.flowOn
 import com.scicc.omega.vision.data.CategoryRules
 import com.scicc.omega.vision.data.CategoryRulesStore
 import com.scicc.omega.vision.data.KeywordRule
+import com.scicc.omega.vision.engine.CategoryClassifier
 import com.scicc.omega.vision.engine.CategoryCommand
 import com.scicc.omega.vision.engine.CategoryCommands
 import com.scicc.omega.vision.engine.CategoryOrganizer
@@ -52,15 +59,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
     private val analyzer = GalleryAnalyzer(application, dao)
     private val gemini = GeminiApiClient(application)
+    private val onlineCategorizer = OnlineCategorizer(application)
 
     private val rulesStore = CategoryRulesStore(application)
+    private val remoteRules = RemoteRulesStore(application)
+    private val aiStore = AiCategoryStore(application)
 
     private val rawObservations: StateFlow<List<ImageObservation>> =
         dao.observeAll().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    /** Analysis results after user corrections and small-category clean-up. */
+    /** Order matters: published rules first, online AI picks next, the user's own changes always win. */
+    private fun effective(
+        rules: CategoryRules,
+        remote: List<KeywordRule>,
+        ai: Map<String, String>
+    ): CategoryRules = rules.copy(
+        keywordRules = remote + rules.keywordRules,
+        overrides = ai.filterValues { it.isNotBlank() } + rules.overrides
+    )
+
+    /** Analysis results after rules, AI picks, user corrections and small-category clean-up. */
     val observations: StateFlow<List<ImageObservation>> =
-        combine(rawObservations, rulesStore.rules) { raw, rules -> CategoryOrganizer.organize(raw, rules) }
+        combine(rawObservations, rulesStore.rules, remoteRules.rules, aiStore.map) { raw, rules, remote, ai ->
+            CategoryOrganizer.organize(raw, effective(rules, remote, ai))
+        }
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -106,8 +128,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _status = MutableStateFlow<String?>(null)
     val status: StateFlow<String?> = _status.asStateFlow()
 
+    private val _availableUpdate = MutableStateFlow<UpdateInfo?>(null)
+    val availableUpdate: StateFlow<UpdateInfo?> = _availableUpdate.asStateFlow()
+
     private var scanJob: Job? = null
+    private var aiJob: Job? = null
     private var nextId = 1L
+
+    init {
+        checkForUpdates()
+    }
+
+    fun dismissUpdate() {
+        _availableUpdate.value = null
+    }
+
+    /** Quietly refreshes the published category rules and looks for a newer app build. */
+    private fun checkForUpdates() {
+        viewModelScope.launch {
+            try {
+                remoteRules.refreshIfStale()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // rules stay as they were
+            }
+            _availableUpdate.value = UpdateChecker.check(BuildConfig.BUILD_NUMBER)
+        }
+    }
 
     fun selectCategory(category: String?) {
         _selectedCategory.value = category
@@ -137,6 +185,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _scanning.value = false
                 _progress.value = null
             }
+            classifyOnline()
+        }
+    }
+
+    /**
+     * When a Gemini key is saved and the phone is online, photos still in Uncategorized get an
+     * online second opinion (a small batch per scan). Each result is validated before it is used.
+     */
+    private fun classifyOnline() {
+        if (aiJob?.isActive == true) return
+        aiJob = viewModelScope.launch {
+            val key = settings.apiKey.first().trim()
+            if (key.isEmpty()) return@launch
+            val uncategorized = CategoryClassifier.UNCATEGORIZED
+            val known = observations.value.map { it.category }.filter { it != uncategorized }.distinct()
+            val todo = observations.value
+                .filter { it.category == uncategorized && aiStore.map.value[it.uri] == null }
+                .take(AI_BATCH)
+            var sorted = 0
+            var failures = 0
+            for (o in todo) {
+                val suggestion = try {
+                    onlineCategorizer.suggest(key, o, known)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
+                if (suggestion == null) {
+                    failures++
+                    if (failures >= 3) break
+                    continue
+                }
+                failures = 0
+                if (suggestion.equals(uncategorized, ignoreCase = true)) {
+                    aiStore.put(o.uri, "")
+                } else {
+                    aiStore.put(o.uri, suggestion)
+                    sorted++
+                }
+            }
+            if (sorted > 0) _status.value = "Online AI sorted $sorted more photo(s)"
         }
     }
 
@@ -171,6 +261,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun currentRules(): CategoryRules =
+        effective(rulesStore.rules.value, remoteRules.rules.value, aiStore.map.value)
+
     /** Category-editing requests ("move dog photos to Pets") are handled on the device. */
     private fun handleCommand(question: String, scope: String, currentUri: String?): Boolean {
         val existing = observations.value.flatMap { it.categories() }.distinct()
@@ -180,7 +273,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rulesStore.update { r ->
                     r.copy(keywordRules = r.keywordRules + cmd.keywords.map { KeywordRule(it, cmd.category) })
                 }
-                val n = CategoryOrganizer.organize(rawObservations.value, rulesStore.rules.value)
+                val n = CategoryOrganizer.organize(rawObservations.value, currentRules())
                     .count { it.category == cmd.category }
                 "Done. Photos matching ${cmd.keywords.joinToString(", ") { "\"$it\"" }} now go to " +
                     "\"${cmd.category}\" ($n photo(s) in it now). New photos follow this rule too. " +
@@ -188,7 +281,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             is CategoryCommand.MoveCategory -> {
                 rulesStore.update { r -> r.copy(renames = r.renames + (cmd.from to cmd.to)) }
-                val n = CategoryOrganizer.organize(rawObservations.value, rulesStore.rules.value)
+                val n = CategoryOrganizer.organize(rawObservations.value, currentRules())
                     .count { it.category == cmd.to }
                 "Done. \"${cmd.from}\" is now \"${cmd.to}\" ($n photo(s))."
             }
@@ -202,6 +295,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             CategoryCommand.Reset -> {
                 rulesStore.update { CategoryRules() }
+                aiStore.clear()
                 "All your category changes were removed. Categories are back to the automatic ones."
             }
             CategoryCommand.ShowRules -> {
@@ -253,5 +347,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _messages.update { list -> list.map { if (it.id == botId) reply else it } }
         }
+    }
+
+    private companion object {
+        const val AI_BATCH = 25
     }
 }

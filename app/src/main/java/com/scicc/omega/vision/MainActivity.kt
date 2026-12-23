@@ -6,8 +6,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.scicc.omega.vision.ui.MainScreen
+import com.scicc.omega.vision.ui.MainViewModel
 import com.scicc.omega.vision.ui.OmegaTheme
+import com.scicc.omega.vision.ui.UpdateBanner
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -18,7 +30,20 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             OmegaTheme {
-                MainScreen()
+                val vm: MainViewModel = viewModel()
+                val update by vm.availableUpdate.collectAsState()
+                val info = update
+                Column(Modifier.fillMaxSize()) {
+                    if (info != null) UpdateBanner(info, onDismiss = { vm.dismissUpdate() })
+                    val bodyModifier = if (info != null) {
+                        Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                    } else {
+                        Modifier
+                    }
+                    Box(Modifier.weight(1f).then(bodyModifier)) {
+                        MainScreen(vm)
+                    }
+                }
             }
         }
     }

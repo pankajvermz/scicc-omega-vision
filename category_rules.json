@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "keywords": [
+    { "k": "aadhaar", "c": "Documents" },
+    { "k": "passport", "c": "Documents" },
+    { "k": "driving licence", "c": "Documents" },
+    { "k": "boarding pass", "c": "Documents" },
+    { "k": "invoice", "c": "Receipts & Bills" }
+  ]
+}
