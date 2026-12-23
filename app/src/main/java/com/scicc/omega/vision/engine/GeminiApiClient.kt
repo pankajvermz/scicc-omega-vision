@@ -36,7 +36,9 @@ object LinkExtractor {
 /**
  * Ask AI. Answers are grounded in the stored analysis records (summary, OCR, keywords, objects)
  * of the images in scope; thumbnails are attached for visual questions within API limits.
- * All failures are thrown as [GeminiException] so the UI can show them.
+ *
+ * Gemini is optional: when it has no key, is rate limited (HTTP 429), is cooling down, is down or
+ * unreachable, the answer is produced locally from the stored index instead of showing an error.
  */
 class GeminiApiClient(private val context: Context) {
 
@@ -50,9 +52,37 @@ class GeminiApiClient(private val context: Context) {
         scope: List<ImageObservation>,
         galleryTotal: Int
     ): AiAnswer {
-        if (apiKey.isBlank()) return if (scope.size == 1) offlineSingle(question, scope[0]) else offlineScope(question, scopeLabel, scope)
         if (scope.isEmpty()) return AiAnswer("There are no analyzed images in this scope yet.", offline = true)
+        if (apiKey.isBlank()) return local(question, scopeLabel, scope, "no Gemini API key saved")
 
+        val cooldownLeftMs = cooldownUntilMs - System.currentTimeMillis()
+        if (cooldownLeftMs > 0) {
+            return local(
+                question, scopeLabel, scope,
+                "Gemini is cooling down after a rate limit (about ${(cooldownLeftMs / 1000) + 1}s left)"
+            )
+        }
+
+        return try {
+            askGemini(apiKey, useWebSearch, question, scopeLabel, scope, galleryTotal)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: GeminiException) {
+            if (e.httpCode == 429) cooldownUntilMs = System.currentTimeMillis() + COOLDOWN_MS
+            local(question, scopeLabel, scope, e.message ?: "Gemini unavailable")
+        } catch (e: Exception) {
+            local(question, scopeLabel, scope, "Gemini failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private suspend fun askGemini(
+        apiKey: String,
+        useWebSearch: Boolean,
+        question: String,
+        scopeLabel: String,
+        scope: List<ImageObservation>,
+        galleryTotal: Int
+    ): AiAnswer {
         val t = tokens(question)
         val ordered = rank(question, scope)
         val single = scope.size == 1
@@ -102,7 +132,6 @@ class GeminiApiClient(private val context: Context) {
         }
 
         val input = JSONArray().put(core.textItem(prompt))
-        var attached = 0
         for (o in thumbs) {
             val side = if (single) SINGLE_SIDE else THUMB_SIDE
             val b64 = withContext(Dispatchers.IO) { core.encodeImage(Uri.parse(o.uri), side, if (single) 82 else 70) }
@@ -110,7 +139,6 @@ class GeminiApiClient(private val context: Context) {
             val number = shown.indexOf(o) + 1
             input.put(core.textItem("Image $number: ${o.displayName}"))
             input.put(core.imageItem(b64))
-            attached++
         }
         input.put(core.textItem("User question: $question"))
         return core.interact(apiKey, SYSTEM_PROMPT, input, useWebSearch)
@@ -180,14 +208,17 @@ class GeminiApiClient(private val context: Context) {
 
     private fun isVisualQuestion(q: String): Boolean = VISUAL.containsMatchIn(q)
 
-    // ---------------------------------------------------------------- offline fallback
+    // ---------------------------------------------------------------- local (no Gemini) answers
 
-    private fun offlineScope(question: String, label: String, all: List<ImageObservation>): AiAnswer {
+    private fun local(question: String, label: String, scope: List<ImageObservation>, reason: String): AiAnswer =
+        if (scope.size == 1) offlineSingle(question, scope[0], reason) else offlineScope(question, label, scope, reason)
+
+    private fun offlineScope(question: String, label: String, all: List<ImageObservation>, reason: String): AiAnswer {
         val t = tokens(question)
         val breakdown = all.flatMap { it.categories() }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
         val wantsLinks = LINK_WORDS.containsMatchIn(question)
         val text = buildString {
-            appendLine("Offline mode - no Gemini API key saved, so this is a local search of the stored analysis.")
+            appendLine("Answered locally from your stored image index ($reason). Gemini will be used again automatically when available.")
             appendLine()
             appendLine("Scope: $label - ${all.size} analyzed images.")
             appendLine("Categories:")
@@ -204,7 +235,12 @@ class GeminiApiClient(private val context: Context) {
                 appendLine()
             }
             if (t.isEmpty()) {
-                append("Type keywords (for example 'receipt', 'dog', 'beach') to find matching images.")
+                appendLine("Most recent images in this scope:")
+                all.sortedByDescending { it.dateAddedSec }.take(OFFLINE_MAX_MATCHES).forEachIndexed { i, o ->
+                    appendLine("${i + 1}. ${o.displayName} - ${o.categories().first()} - " + describe(o))
+                }
+                if (all.size > OFFLINE_MAX_MATCHES) appendLine("...and ${all.size - OFFLINE_MAX_MATCHES} more.")
+                append("Type keywords (for example 'receipt', 'dog', 'beach', or a name in the text) to narrow it down.")
             } else {
                 val matches = all.map { it to score(it, t) }.filter { it.second > 0 }
                     .sortedWith(compareByDescending<Pair<ImageObservation, Double>> { it.second }
@@ -214,8 +250,8 @@ class GeminiApiClient(private val context: Context) {
                 } else {
                     appendLine("${matches.size} image(s) match: ${t.joinToString(", ")}")
                     matches.take(OFFLINE_MAX_MATCHES).forEachIndexed { i, (o, _) ->
-                        appendLine("${i + 1}. ${o.displayName} - ${o.categories().first()} - " +
-                            (o.summary.ifBlank { o.labelList().take(4).joinToString(", ") }.ifBlank { "no description" }))
+                        appendLine("${i + 1}. ${o.displayName} - ${o.categories().first()} - ${describe(o)}")
+                        snippet(o, t)?.let { appendLine("   text: $it") }
                     }
                     if (matches.size > OFFLINE_MAX_MATCHES) append("...and ${matches.size - OFFLINE_MAX_MATCHES} more.")
                 }
@@ -224,10 +260,19 @@ class GeminiApiClient(private val context: Context) {
         return AiAnswer(text, offline = true)
     }
 
-    private fun offlineSingle(question: String, obs: ImageObservation): AiAnswer {
+    private fun describe(o: ImageObservation): String =
+        o.summary.ifBlank { o.labelList().filter { !it.startsWith("Why: ") }.take(4).joinToString(", ") }
+            .ifBlank { "no description" }
+
+    private fun snippet(o: ImageObservation, t: List<String>): String? {
+        val line = o.ocrText.lines().firstOrNull { l -> t.any { l.lowercase(Locale.ROOT).contains(it) } } ?: return null
+        return line.trim().take(120)
+    }
+
+    private fun offlineSingle(question: String, obs: ImageObservation, reason: String): AiAnswer {
         val t = tokens(question)
         val text = buildString {
-            appendLine("Offline mode - no Gemini API key saved. Here is what was stored for this image:")
+            appendLine("Answered locally from the stored analysis ($reason). Here is what is known about this image:")
             appendLine()
             appendLine("File: ${obs.displayName}")
             appendLine("Category: ${obs.categories().joinToString(", ")}")
@@ -267,6 +312,10 @@ class GeminiApiClient(private val context: Context) {
         const val MAX_RECORDS = 60
         const val MAX_LINKS = 80
         const val OFFLINE_MAX_MATCHES = 15
+        const val COOLDOWN_MS = 90_000L
+
+        /** Shared across instances: after a 429 Gemini is not called again until this time. */
+        @Volatile var cooldownUntilMs: Long = 0L
 
         val VISUAL = Regex(
             "\\b(see|look|looks|show|shows|shown|color|colour|wear|wearing|wears|describe|picture|photo|image|" +
@@ -288,7 +337,7 @@ class GeminiApiClient(private val context: Context) {
             "any", "are", "there", "images", "image", "photos", "photo", "pictures", "picture",
             "have", "has", "that", "this", "from", "about", "tell", "list", "give", "does", "did",
             "can", "you", "your", "please", "where", "when", "who", "them", "they", "these",
-            "those", "into", "were", "was", "been", "not", "but", "gallery", "phone", "much"
+            "those", "into", "were", "was", "been", "not", "but", "gallery", "phone", "much", "got"
         )
     }
 }
