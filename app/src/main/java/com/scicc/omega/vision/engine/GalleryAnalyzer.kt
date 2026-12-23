@@ -83,7 +83,8 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
                 coroutineContext.ensureActive()
                 onProgress(ScanProgress(index + 1, total, entry.displayName))
                 val observation = analyzeOne(entry, labeler, recognizer, faceDetector)
-                dao.upsert(observation)
+                val previous = dao.getByUri(observation.uri)
+                dao.upsert(if (previous != null) observation.withDeepFrom(previous) else observation)
                 done++
             }
         } finally {

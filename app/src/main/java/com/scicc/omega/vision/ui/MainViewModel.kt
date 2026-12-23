@@ -17,7 +17,10 @@ import com.scicc.omega.vision.data.SettingsStore
 import com.scicc.omega.vision.engine.AiAnswer
 import com.scicc.omega.vision.engine.GalleryAnalyzer
 import com.scicc.omega.vision.engine.GeminiApiClient
-import com.scicc.omega.vision.engine.OnlineCategorizer
+import com.scicc.omega.vision.engine.DeepAnalyzer
+import com.scicc.omega.vision.engine.GeminiCore
+import com.scicc.omega.vision.engine.GeminiException
+import kotlinx.coroutines.yield
 import com.scicc.omega.vision.engine.ScanProgress
 import com.scicc.omega.vision.engine.UpdateChecker
 import com.scicc.omega.vision.engine.UpdateInfo
@@ -42,6 +45,8 @@ import com.scicc.omega.vision.engine.CategoryOrganizer
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class DeepProgress(val done: Int, val total: Int, val currentName: String, val paused: Boolean = false)
+
 data class ChatMessage(
     val id: Long,
     val fromUser: Boolean,
@@ -58,8 +63,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val dao = AppDatabase.get(application).imageDao()
     private val settings = SettingsStore(application)
     private val analyzer = GalleryAnalyzer(application, dao)
-    private val gemini = GeminiApiClient(application)
-    private val onlineCategorizer = OnlineCategorizer(application)
+    private val core = GeminiCore()
+    private val gemini = GeminiApiClient(application, core)
+    private val deepAnalyzer = DeepAnalyzer(application, core)
 
     private val rulesStore = CategoryRulesStore(application)
     private val remoteRules = RemoteRulesStore(application)
@@ -132,7 +138,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val availableUpdate: StateFlow<UpdateInfo?> = _availableUpdate.asStateFlow()
 
     private var scanJob: Job? = null
-    private var aiJob: Job? = null
+    private var deepJob: Job? = null
+    private var deepPaused = false
+    private var askJob: Job? = null
+    private var expandJob: Job? = null
+
+    private val _deep = MutableStateFlow<DeepProgress?>(null)
+    val deepProgress: StateFlow<DeepProgress?> = _deep.asStateFlow()
+
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error.asStateFlow()
+
+    private val _expansion = MutableStateFlow<Pair<String, List<String>>?>(null)
+    val expansion: StateFlow<Pair<String, List<String>>?> = _expansion.asStateFlow()
+
+    fun dismissError() {
+        _error.value = null
+    }
     private var nextId = 1L
 
     init {
@@ -185,48 +207,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _scanning.value = false
                 _progress.value = null
             }
-            classifyOnline()
+            startDeep()
         }
     }
 
-    /**
-     * When a Gemini key is saved and the phone is online, photos still in Uncategorized get an
-     * online second opinion (a small batch per scan). Each result is validated before it is used.
-     */
-    private fun classifyOnline() {
-        if (aiJob?.isActive == true) return
-        aiJob = viewModelScope.launch {
-            val key = settings.apiKey.first().trim()
-            if (key.isEmpty()) return@launch
-            val uncategorized = CategoryClassifier.UNCATEGORIZED
-            val known = observations.value.map { it.category }.filter { it != uncategorized }.distinct()
-            val todo = observations.value
-                .filter { it.category == uncategorized && aiStore.map.value[it.uri] == null }
-                .take(AI_BATCH)
-            var sorted = 0
-            var failures = 0
+    /** Starts (or continues) the Gemini deep analysis of every photo that is new, outdated or failed. */
+    fun startDeep(retryFailed: Boolean = false) {
+        if (deepJob?.isActive == true) return
+        deepPaused = false
+        deepJob = viewModelScope.launch { runDeep(retryFailed) }
+    }
+
+    fun pauseDeep() {
+        deepPaused = true
+        deepJob?.cancel()
+        deepJob = null
+        _deep.update { it?.copy(paused = true) ?: DeepProgress(0, 0, "", true) }
+    }
+
+    fun resumeDeep() = startDeep()
+
+    fun retryFailedDeep() = startDeep(true)
+
+    private suspend fun runDeep(retryFailed: Boolean) {
+        val key = settings.apiKey.first().trim()
+        if (key.isEmpty() || !settings.deepAnalysis.first()) {
+            _deep.value = null
+            return
+        }
+        try {
+            if (retryFailed) dao.resetFailedDeep()
+            val todo = dao.getNeedingDeep(MAX_DEEP_ATTEMPTS, DeepAnalyzer.VERSION)
+            if (todo.isEmpty()) return
+            val known = observations.value.map { it.category }.distinct()
+            var done = 0
+            var failed = 0
+            _deep.value = DeepProgress(0, todo.size, "")
             for (o in todo) {
-                val suggestion = try {
-                    onlineCategorizer.suggest(key, o, known)
+                yield()
+                _deep.value = DeepProgress(done, todo.size, o.displayName)
+                try {
+                    val r = deepAnalyzer.analyze(key, o, known)
+                    val ocr = if (r.ocrText.length >= o.ocrText.length) r.ocrText else o.ocrText
+                    dao.saveDeep(
+                        o.uri, r.summary, r.keywords, r.objectsAndScenes, r.category, r.confidence,
+                        System.currentTimeMillis(), DeepAnalyzer.VERSION, ocr
+                    )
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: GeminiException) {
+                    if (e.stopsBatch) {
+                        _error.value = "Deep analysis stopped after $done of ${todo.size}: ${e.message}"
+                        return
+                    }
+                    dao.markDeepFailed(o.uri, System.currentTimeMillis())
+                    failed++
                 } catch (e: Exception) {
-                    null
+                    dao.markDeepFailed(o.uri, System.currentTimeMillis())
+                    failed++
                 }
-                if (suggestion == null) {
-                    failures++
-                    if (failures >= 3) break
-                    continue
-                }
-                failures = 0
-                if (suggestion.equals(uncategorized, ignoreCase = true)) {
-                    aiStore.put(o.uri, "")
-                } else {
-                    aiStore.put(o.uri, suggestion)
-                    sorted++
-                }
+                done++
             }
-            if (sorted > 0) _status.value = "Online AI sorted $sorted more photo(s)"
+            _status.value = "AI analysis finished: ${done - failed} analysed" +
+                if (failed > 0) ", $failed failed (will retry)" else ""
+        } finally {
+            if (!deepPaused) _deep.value = null
+        }
+    }
+
+    /** Optional AI query expansion for search; result arrives through [expansion]. */
+    fun expandSearch(query: String) {
+        expandJob?.cancel()
+        expandJob = viewModelScope.launch {
+            val key = settings.apiKey.first().trim()
+            if (key.isEmpty()) {
+                _expansion.value = null
+                return@launch
+            }
+            _expansion.value = query to gemini.expandQuery(key, query)
         }
     }
 
@@ -234,22 +292,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settings.setApiKey(key.trim())
             settings.setUseWebSearch(webSearch)
+            startDeep()
         }
     }
 
-    fun askAllImages(question: String) {
+    fun askAllImages(question: String) =
+        askScope("All Images (${observations.value.size})", observations.value.map { it.uri }, question)
+
+    fun askAboutImage(obs: ImageObservation, question: String) =
+        askScope(obs.displayName, listOf(obs.uri), question)
+
+    /** Ask AI about any set of photos: one, selected, a whole category, search results. */
+    fun askScope(label: String, uris: List<String>, question: String) {
         val q = question.trim()
         if (q.isEmpty() || _asking.value) return
-        val scope = "All Images (${observations.value.size})"
-        if (handleCommand(q, scope, null)) return
-        runAsk(q, scope) { key, web -> gemini.askAboutAll(key, web, q, observations.value) }
+        val set = uris.toSet()
+        val imgs = observations.value.filter { it.uri in set }
+        val scope = if (imgs.size == 1 || label.startsWith("All Images")) label else "$label (${imgs.size})"
+        if (handleCommand(q, scope, imgs.singleOrNull()?.uri)) return
+        runAsk(q, scope) { key, web -> gemini.ask(key, web, q, scope, imgs) }
     }
 
-    fun askAboutImage(obs: ImageObservation, question: String) {
-        val q = question.trim()
-        if (q.isEmpty() || _asking.value) return
-        if (handleCommand(q, obs.displayName, obs.uri)) return
-        runAsk(q, obs.displayName) { key, web -> gemini.askAboutImage(key, web, q, obs) }
+    fun cancelAsk() {
+        askJob?.cancel()
     }
 
     private fun postLocal(question: String, scope: String, answer: String) {
@@ -318,7 +383,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         block: suspend (apiKey: String, useWeb: Boolean) -> AiAnswer
     ) {
         _asking.value = true
-        viewModelScope.launch {
+        askJob = viewModelScope.launch {
             val key = settings.apiKey.first().trim()
             val web = settings.useWebSearch.first()
             val effectiveWeb = key.isNotEmpty() && web
@@ -328,28 +393,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it + ChatMessage(userId, true, question, scope) +
                     ChatMessage(botId, false, "", scope, webSearch = effectiveWeb, pending = true)
             }
-            val reply = try {
+            fun replace(m: ChatMessage) = _messages.update { list -> list.map { if (it.id == botId) m else it } }
+            try {
                 val a = block(key, web)
-                ChatMessage(
-                    botId, false, a.text, scope,
-                    webSearch = a.usedWebSearch, offline = a.offline, sources = a.sources
+                replace(
+                    ChatMessage(
+                        botId, false, a.text, scope,
+                        webSearch = a.usedWebSearch, offline = a.offline, sources = a.sources
+                    )
                 )
             } catch (e: CancellationException) {
+                replace(ChatMessage(botId, false, "Cancelled.", scope))
                 throw e
+            } catch (e: GeminiException) {
+                _error.value = e.message
+                replace(ChatMessage(botId, false, "Could not get an answer: ${e.message}", scope))
             } catch (e: Exception) {
-                ChatMessage(
-                    botId, false,
-                    "Something went wrong: ${e.message ?: e.javaClass.simpleName}",
-                    scope, webSearch = false
-                )
+                val m = "Something went wrong: ${e.message ?: e.javaClass.simpleName}"
+                _error.value = m
+                replace(ChatMessage(botId, false, m, scope))
             } finally {
                 _asking.value = false
             }
-            _messages.update { list -> list.map { if (it.id == botId) reply else it } }
         }
     }
 
     private companion object {
-        const val AI_BATCH = 25
+        const val MAX_DEEP_ATTEMPTS = 3
     }
 }
