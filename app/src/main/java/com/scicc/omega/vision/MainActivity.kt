@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -23,6 +24,8 @@ import com.scicc.omega.vision.ui.OmegaTheme
 import com.scicc.omega.vision.ui.UpdateBanner
 
 class MainActivity : ComponentActivity() {
+    private val scanViewModel: MainViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -55,6 +58,8 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         // The app scans in the foreground while it is open.
         ScanWorker.cancel(applicationContext)
+        // Continue an unfinished scan from the saved progress (no-op when one is already running).
+        if (ScanWorker.hasMediaPermission(applicationContext)) scanViewModel.startScan(false)
     }
 
     override fun onStop() {

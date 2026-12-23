@@ -29,6 +29,7 @@ import org.json.JSONArray
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
+/** [current] and [total] count the whole gallery, so a resumed scan continues from its saved position. */
 data class ScanProgress(val current: Int, val total: Int, val currentName: String)
 
 class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
@@ -74,7 +75,11 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
         if (since > 0 && row.analyzedAtMs < since) return true
         if (entry.sizeBytes > 0 && row.sizeBytes != entry.sizeBytes) return true
         if (row.modifiedSec > 0 && entry.modifiedSec > row.modifiedSec) return true
-        if (row.analysisStatus == ImageObservation.STATUS_PENDING) return true
+        // Waiting for the online AI (it stopped, e.g. rate limit). The on-device category is already
+        // saved, so do not queue these again at once, otherwise the scan never reaches the end.
+        if (row.analysisStatus == ImageObservation.STATUS_PENDING) {
+            return System.currentTimeMillis() - row.analyzedAtMs > AI_RETRY_MS
+        }
         if (row.analysisStatus == ImageObservation.STATUS_FAILED) return retryFailed
         // analyzed on-device only, and a Gemini key is available now: upgrade to the deep pass
         if (hasKey && row.analysisSource != ImageObservation.SOURCE_GEMINI) return true
@@ -94,9 +99,11 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
         val all = queryMediaStore()
         val rows: Map<String, ScanRow> = dao.scanRows().associateBy { it.uri }
         val pending = all.filter { needsWork(it, rows[it.uri.toString()], since, retryFailed, hasKey) }
-        val total = pending.size
-        onProgress(ScanProgress(0, total, ""))
-        if (total == 0) {
+        // Progress is shown against the whole gallery: photos that are already saved count as done.
+        val total = all.size
+        val alreadyDone = total - pending.size
+        onProgress(ScanProgress(alreadyDone, total, ""))
+        if (pending.isEmpty()) {
             ScanState.finish(context)
             return 0
         }
@@ -122,7 +129,7 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
                 // pause / resume
                 if (paused.value) paused.first { !it }
                 coroutineContext.ensureActive()
-                onProgress(ScanProgress(index + 1, total, entry.displayName))
+                onProgress(ScanProgress(alreadyDone + index + 1, total, entry.displayName))
 
                 val local = analyzeLocal(entry, labeler, recognizer, faceDetector)
                 var observation: ImageObservation
@@ -337,6 +344,7 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
         val paused = MutableStateFlow(false)
 
         private const val MAX_AI_FAILURES = 3
+        private const val AI_RETRY_MS = 15L * 60 * 1000
         private const val OCR_STORE_CAP = 4000
         const val ANALYSIS_VERSION = 5
         private const val CONFIDENCE_THRESHOLD = 0.5f
