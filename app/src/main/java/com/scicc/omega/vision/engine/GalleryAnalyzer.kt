@@ -128,10 +128,12 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
             loaded.bitmap.recycle()
         }
 
-        val categories = CategoryClassifier.classify(labels, ocr, entry.bucketName, entry.displayName, faces)
+        val result = CategoryClassifier.classifyDetailed(labels, ocr, entry.bucketName, entry.displayName, faces)
+        val categories = result.categories
         val formatted = JSONArray()
         if (faces > 0) formatted.put("Faces detected: $faces")
         labels.forEach { (text, conf) -> formatted.put("$text (${(conf * 100).roundToInt()}%)") }
+        result.reasons.forEach { formatted.put("Why: $it") }
         val faceWords = if (faces > 0) "face person people " else ""
 
         return ImageObservation(
@@ -197,7 +199,7 @@ class GalleryAnalyzer(private val context: Context, private val dao: ImageDao) {
     }
 
     private companion object {
-        const val ANALYSIS_VERSION = 2
+        const val ANALYSIS_VERSION = 3
         const val CONFIDENCE_THRESHOLD = 0.5f
         const val MAX_ANALYSIS_SIDE = 1600
         const val OCR_CAP = 2000

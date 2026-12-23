@@ -130,47 +130,66 @@ object CategoryClassifier {
         if (keyword.contains(' ')) label.contains(keyword)
         else words.contains(keyword) || words.contains(keyword + "s")
 
-    /**
-     * @param labels ML Kit labels as (text, confidence 0..1)
-     * @param faceCount number of faces found by ML Kit face detection
-     * @return categories, best match first (1 to 3 entries)
-     */
+    class Result(val categories: List<String>, val reasons: List<String>)
+
+    private const val STRONG_CONFIDENCE = 0.6f
+
     fun classify(
         labels: List<Pair<String, Float>>,
         ocrText: String,
         bucketName: String,
         displayName: String,
         faceCount: Int = 0
-    ): List<String> {
+    ): List<String> = classifyDetailed(labels, ocrText, bucketName, displayName, faceCount).categories
+
+    /**
+     * Every category must be backed by evidence: a strong (non-generic) AI keyword at
+     * 60% confidence or more, a detected face, OCR text, or the folder / file name.
+     * Generic keywords (hand, skin, text, screen...) alone never create a category.
+     */
+    fun classifyDetailed(
+        labels: List<Pair<String, Float>>,
+        ocrText: String,
+        bucketName: String,
+        displayName: String,
+        faceCount: Int = 0
+    ): Result {
         val scores = HashMap<String, Float>()
+        val strongConfidence = HashMap<String, Float>()
+        val evidence = HashMap<String, MutableList<String>>()
+        val signals = HashMap<String, MutableList<String>>()
         fun add(category: String, value: Float) {
             scores[category] = (scores[category] ?: 0f) + value
         }
+        fun signal(category: String, text: String, value: Float) {
+            add(category, value)
+            signals.getOrPut(category) { mutableListOf() }.add(text)
+        }
 
-        // 1. ML Kit labels
-        var strongAnimalConfidence = 0f
-        for ((label, confidence) in labels) {
+        // 1. AI keywords (ML Kit labels), best 8 only
+        for ((label, confidence) in labels.sortedByDescending { it.second }.take(8)) {
             val lower = label.lowercase(Locale.ROOT)
             val words = lower.split(splitter).filter { it.isNotEmpty() }.toSet()
             for (rule in rules) {
-                for (keyword in rule.keywords) {
-                    if (matches(lower, words, keyword)) {
-                        val strength = if (keyword in weakKeywords) 0.5f else 1f
-                        add(rule.category, rule.weight * confidence * 2f * strength)
-                        if (rule.category == ANIMALS && keyword in strongAnimals) {
-                            strongAnimalConfidence = maxOf(strongAnimalConfidence, confidence)
-                        }
-                    }
+                val strongKeyword = rule.keywords.firstOrNull {
+                    it !in weakKeywords && matches(lower, words, it)
                 }
+                val keyword = strongKeyword ?: rule.keywords.firstOrNull { matches(lower, words, it) }
+                    ?: continue
+                val isStrong = strongKeyword != null
+                add(rule.category, rule.weight * confidence * 2f * (if (isStrong) 1f else 0.4f))
+                if (isStrong) {
+                    strongConfidence[rule.category] =
+                        maxOf(strongConfidence[rule.category] ?: 0f, confidence)
+                }
+                evidence.getOrPut(rule.category) { mutableListOf() }.add(label)
             }
         }
-        // Animals need a real animal label, not just Fur / Mammal / Wildlife.
-        if (strongAnimalConfidence < 0.6f) scores.remove(ANIMALS)
 
-        // 2. Faces: a detected face means the photo is about people.
+        // 2. Faces
         if (faceCount > 0) {
-            add(PEOPLE, 5f + minOf(faceCount, 6) * 0.8f)
-            if (faceCount >= 3) add(GROUPS, 4f)
+            signal(PEOPLE, "$faceCount face(s) detected", 5f + minOf(faceCount, 6) * 0.8f)
+            if (faceCount >= 3) signal(GROUPS, "$faceCount faces in one photo", 4f)
         }
 
         // 3. Folder and file name hints
@@ -178,35 +197,58 @@ object CategoryClassifier {
         val name = displayName.lowercase(Locale.ROOT)
         val screenshotContext = bucket.contains("screenshot") ||
             name.contains("screenshot") || name.contains("screen_shot") || name.contains("screen shot")
-        if (screenshotContext) add(SCREENSHOTS, 4f)
-        if (listOf("document", "scan", "receipt", "pdf", "invoice").any { bucket.contains(it) }) add(DOCUMENTS, 3f)
-        if (listOf("receipt", "invoice", "scan", "bill").any { name.contains(it) }) add(DOCUMENTS, 3f)
-        if (bucket.contains("selfie") || name.contains("selfie") || name.contains("portrait")) add(PEOPLE, 3f)
+        if (screenshotContext) signal(SCREENSHOTS, "screenshot folder / file name", 4f)
+        if (listOf("document", "scan", "receipt", "pdf", "invoice").any { bucket.contains(it) }) {
+            signal(DOCUMENTS, "document-like folder name", 3f)
+        }
+        if (listOf("receipt", "invoice", "scan", "bill").any { name.contains(it) }) {
+            signal(DOCUMENTS, "document-like file name", 3f)
+        }
+        if (bucket.contains("selfie") || name.contains("selfie") || name.contains("portrait")) {
+            signal(PEOPLE, "selfie / portrait name", 3f)
+        }
 
-        // 4. OCR word count and receipt vocabulary
+        // 4. OCR text
         val ocrWords = ocrText.lines().flatMap { it.split(' ') }.filter { it.isNotBlank() }
         val wordCount = ocrWords.size
         val receiptHits = ocrWords.count {
             it.lowercase(Locale.ROOT).trim(':', '.', ',', ';') in receiptWords
         }
-        if (receiptHits >= 2) add(DOCUMENTS, 2.5f + minOf(receiptHits, 6) * 0.3f)
+        if (receiptHits >= 2) {
+            signal(DOCUMENTS, "receipt words in text", 2.5f + minOf(receiptHits, 6) * 0.3f)
+        }
         when {
             wordCount >= 60 -> {
-                add(DOCUMENTS, 3f)
-                if (screenshotContext) add(SCREENSHOTS, 2f)
+                signal(DOCUMENTS, "$wordCount words of text", 3f)
+                if (screenshotContext) signal(SCREENSHOTS, "text on screenshot", 2f)
             }
             wordCount >= 20 -> {
-                if (screenshotContext) add(SCREENSHOTS, 2.5f) else add(DOCUMENTS, 1.5f)
+                if (screenshotContext) signal(SCREENSHOTS, "$wordCount words on screenshot", 2.5f)
+                else signal(DOCUMENTS, "$wordCount words of text", 1.5f)
             }
-            wordCount >= 8 && screenshotContext -> add(SCREENSHOTS, 1f)
+            wordCount >= 8 && screenshotContext -> signal(SCREENSHOTS, "text on screenshot", 1f)
         }
 
-        val sorted = scores.entries.filter { it.value >= 1.2f }.sortedByDescending { it.value }
-        if (sorted.isEmpty()) return listOf(UNCATEGORIZED)
-        val top = sorted.first().value
-        return sorted
+        // Gate: a category needs real evidence, not just generic keywords.
+        val allowed = scores.entries.filter { (category, value) ->
+            value >= 1.2f &&
+                ((strongConfidence[category] ?: 0f) >= STRONG_CONFIDENCE || signals.containsKey(category))
+        }.sortedByDescending { it.value }
+
+        if (allowed.isEmpty()) {
+            return Result(listOf(UNCATEGORIZED), listOf("$UNCATEGORIZED: no confident keyword matched"))
+        }
+        val top = allowed.first().value
+        val chosen = allowed
             .filterIndexed { index, e -> index == 0 || e.value >= maxOf(1.8f, top * 0.4f) }
             .take(3)
             .map { it.key }
+        val reasons = chosen.map { category ->
+            val parts = ArrayList<String>()
+            evidence[category]?.distinct()?.let { if (it.isNotEmpty()) parts.add("keywords " + it.joinToString(", ")) }
+            signals[category]?.distinct()?.let { parts.addAll(it) }
+            "$category <- " + parts.joinToString("; ")
+        }
+        return Result(chosen, reasons)
     }
 }
