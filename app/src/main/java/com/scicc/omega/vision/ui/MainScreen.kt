@@ -42,6 +42,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
@@ -97,6 +98,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.scicc.omega.vision.data.ImageObservation
+import com.scicc.omega.vision.engine.ImageSearch
+import kotlinx.coroutines.delay
 import com.scicc.omega.vision.data.MediaItem
 import com.scicc.omega.vision.data.MediaKind
 import com.scicc.omega.vision.data.toMediaItem
@@ -121,6 +124,9 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     val messages by vm.messages.collectAsState()
     val asking by vm.asking.collectAsState()
     val status by vm.status.collectAsState()
+    val error by vm.error.collectAsState()
+    val deep by vm.deepProgress.collectAsState()
+    val expansion by vm.expansion.collectAsState()
 
     val permissions = remember {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -215,10 +221,12 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 .consumeWindowInsets(inner)
                 .imePadding()
         ) {
+            error?.let { ErrorBanner(it, onDismiss = { vm.dismissError() }) }
             if (!hasPermission) {
                 PermissionCard(onRequest = { permissionLauncher.launch(permissions) })
             } else {
                 if (scanning) ProgressBanner(progress)
+                deep?.let { DeepBanner(it, onPause = { vm.pauseDeep() }, onResume = { vm.resumeDeep() }) }
                 when (tab) {
                     0 -> ImagesTab(
                         images = images,
@@ -230,6 +238,12 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                         onSelect = { vm.selectCategory(it) },
                         onReanalyze = { vm.startScan(true) },
                         onOpen = openMedia,
+                        onAsk = { label, uris, question ->
+                            vm.askScope(label, uris, question)
+                            tab = 2
+                        },
+                        expansion = expansion,
+                        onExpand = { vm.expandSearch(it) },
                         modifier = Modifier.weight(1f)
                     )
                     1 -> MediaTab(
@@ -239,7 +253,18 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                         onOpen = openMedia,
                         modifier = Modifier.weight(1f)
                     )
-                    2 -> ChatTab(
+                    2 -> Column(Modifier.weight(1f)) {
+                      if (asking) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Waiting for AI\u2026", fontSize = 13.sp)
+                            TextButton(onClick = { vm.cancelAsk() }) { Text("Cancel") }
+                        }
+                      }
+                      ChatTab(
                         messages = messages,
                         asking = asking,
                         imageCount = observations.size,
@@ -247,7 +272,8 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                         webSearch = useWeb,
                         onSend = { vm.askAllImages(it) },
                         modifier = Modifier.weight(1f)
-                    )
+                      )
+                    }
                     3 -> MediaTab(
                         kind = MediaKind.AUDIO,
                         items = audios,
@@ -318,9 +344,19 @@ private fun ImagesTab(
     onSelect: (String?) -> Unit,
     onReanalyze: () -> Unit,
     onOpen: (List<MediaItem>, Int) -> Unit,
+    onAsk: (String, List<String>, String) -> Unit,
+    expansion: Pair<String, List<String>>?,
+    onExpand: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var query by rememberSaveable { mutableStateOf("") }
+    var askSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(query) {
+        if (query.isNotBlank()) {
+            delay(900)
+            onExpand(query.trim())
+        }
+    }
     Column(modifier) {
         OutlinedTextField(
             value = query,
@@ -339,22 +375,37 @@ private fun ImagesTab(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
         )
         if (query.isNotBlank()) {
-            val q = query.trim().lowercase(Locale.ROOT)
-            val results = remember(observations, q) {
-                observations.filter {
-                    it.displayName.lowercase(Locale.ROOT).contains(q) ||
-                        it.rawLabels.contains(q) ||
-                        it.ocrText.lowercase(Locale.ROOT).contains(q) ||
-                        it.category.lowercase(Locale.ROOT).contains(q)
-                }.map { it.toMediaItem() }
+            val q = query.trim()
+            val terms = if (expansion != null && expansion.first == q) expansion.second else emptyList()
+            val found = remember(observations, q, terms) { ImageSearch.search(observations, q, terms) }
+            val results = remember(found) { found.map { it.toMediaItem() } }
+            val captions = remember(found) { found.associate { it.uri to it.category } }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "${results.size} results",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp
+                )
+                if (results.isNotEmpty()) {
+                    Button(onClick = { askSearch = true }) { Text("Ask AI") }
+                }
             }
-            Text(
-                "${results.size} results",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-            ThumbGrid(results, onOpen = { onOpen(results, it) })
+            ThumbGrid(results, onOpen = { onOpen(results, it) }, captions = captions)
+            if (askSearch) {
+                AskDialog(
+                    title = "Search \"$q\"",
+                    count = results.size,
+                    onDismiss = { askSearch = false },
+                    onSend = { question ->
+                        askSearch = false
+                        onAsk("Search \"$q\"", found.map { it.uri }, question)
+                    }
+                )
+            }
         } else {
             SubTabs(listOf("All", "Folders", "AI Categories"), sub, onSelect = onSub)
             when (sub) {
@@ -378,7 +429,8 @@ private fun ImagesTab(
                     scanning = scanning,
                     onSelect = onSelect,
                     onReanalyze = onReanalyze,
-                    onOpen = onOpen
+                    onOpen = onOpen,
+                    onAsk = onAsk
                 )
             }
         }
@@ -389,7 +441,9 @@ private fun ImagesTab(
 private fun ThumbGrid(
     items: List<MediaItem>,
     onOpen: (Int) -> Unit,
-    captions: Map<String, String> = emptyMap()
+    captions: Map<String, String> = emptyMap(),
+    selection: Set<String>? = null,
+    onToggle: (String) -> Unit = {}
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
@@ -400,7 +454,35 @@ private fun ThumbGrid(
     ) {
         items(count = items.size, key = { items[it].uri }) { i ->
             val item = items[i]
-            MediaThumb(item, onClick = { onOpen(i) }, caption = captions[item.uri])
+            Box {
+                MediaThumb(
+                    item,
+                    onClick = { if (selection != null) onToggle(item.uri) else onOpen(i) },
+                    caption = captions[item.uri]
+                )
+                if (selection?.contains(item.uri) == true) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .background(Color(0x663B82F6), RoundedCornerShape(8.dp))
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .size(22.dp)
+                            .background(Color(0xFF3B82F6), RoundedCornerShape(11.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Check,
+                            contentDescription = "Selected",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -412,7 +494,8 @@ private fun CategoriesView(
     scanning: Boolean,
     onSelect: (String?) -> Unit,
     onReanalyze: () -> Unit,
-    onOpen: (List<MediaItem>, Int) -> Unit
+    onOpen: (List<MediaItem>, Int) -> Unit,
+    onAsk: (String, List<String>, String) -> Unit
 ) {
     val counts = remember(observations) {
         observations.flatMap { it.categories() }.groupingBy { it }.eachCount().entries
@@ -425,6 +508,11 @@ private fun CategoriesView(
     val captions = remember(filtered) {
         filtered.associate { it.uri to it.categories().joinToString(" + ") }
     }
+    var selectMode by remember { mutableStateOf(false) }
+    var picked by remember { mutableStateOf(setOf<String>()) }
+    var askTarget by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
+    val scopeName = "AI Category: ${selected ?: "All"}"
+
     Column(Modifier.fillMaxSize()) {
         LazyRow(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
@@ -433,7 +521,7 @@ private fun CategoriesView(
             item {
                 FilterChip(
                     selected = selected == null,
-                    onClick = { onSelect(null) },
+                    onClick = { onSelect(null); picked = emptySet() },
                     label = { Text("All (${observations.size})") }
                 )
             }
@@ -441,7 +529,7 @@ private fun CategoriesView(
                 val entry = counts[i]
                 FilterChip(
                     selected = selected == entry.key,
-                    onClick = { onSelect(entry.key) },
+                    onClick = { onSelect(entry.key); picked = emptySet() },
                     label = { Text("${entry.key} (${entry.value})") }
                 )
             }
@@ -456,20 +544,67 @@ private fun CategoriesView(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 13.sp
             )
-            OutlinedButton(onClick = onReanalyze, enabled = !scanning) {
-                Text("Re-analyze all")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    selectMode = !selectMode
+                    picked = emptySet()
+                }) { Text(if (selectMode) "Done" else "Select") }
+                Button(
+                    onClick = { askTarget = scopeName to filtered.map { it.uri } },
+                    enabled = filtered.isNotEmpty()
+                ) { Text("Ask AI") }
+                TextButton(onClick = onReanalyze, enabled = !scanning) { Text("Re-analyze") }
             }
         }
-        if (items.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (scanning) "Analyzing your gallery\u2026" else "No analyzed images yet",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+        Box(Modifier.weight(1f)) {
+            if (items.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        if (scanning) "Analyzing your gallery\u2026" else "No analyzed images yet",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                ThumbGrid(
+                    items,
+                    onOpen = { onOpen(items, it) },
+                    captions = captions,
+                    selection = if (selectMode) picked else null,
+                    onToggle = { uri -> picked = if (uri in picked) picked - uri else picked + uri }
                 )
             }
-        } else {
-            ThumbGrid(items, onOpen = { onOpen(items, it) }, captions = captions)
         }
+        if (selectMode) {
+            Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("${picked.size} selected", fontSize = 14.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { picked = items.map { it.uri }.toSet() }) { Text("All") }
+                        Button(
+                            onClick = { askTarget = "Selected images" to picked.toList() },
+                            enabled = picked.isNotEmpty()
+                        ) { Text("Ask AI") }
+                    }
+                }
+            }
+        }
+    }
+    askTarget?.let { (label, uris) ->
+        AskDialog(
+            title = label,
+            count = uris.size,
+            onDismiss = { askTarget = null },
+            onSend = { question ->
+                askTarget = null
+                selectMode = false
+                picked = emptySet()
+                onAsk(label, uris, question)
+            }
+        )
     }
 }
 
@@ -693,7 +828,8 @@ private fun InfoPanel(
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.dateSec * 1000L))
     }
     val all = remember(obs) { obs?.labelList() ?: emptyList() }
-    val keywords = all.filter { !it.startsWith("Why: ") }
+    val keywords = ((obs?.keywords?.split(", ")?.filter { it.isNotBlank() } ?: emptyList()) +
+        all.filter { !it.startsWith("Why: ") }).distinct()
     val reasons = all.filter { it.startsWith("Why: ") }.map { it.removePrefix("Why: ") }
 
     Surface(
@@ -720,6 +856,21 @@ private fun InfoPanel(
             } else {
                 InfoRow("Categories", obs.categories().joinToString(", "), highlight = true)
                 InfoRow("Resolution", "${obs.width} x ${obs.height}")
+                InfoRow(
+                    "AI analysis",
+                    when (obs.analysisStatus) {
+                        "completed" -> "done"
+                        "failed" -> "failed - will retry"
+                        else -> "pending"
+                    }
+                )
+                if (obs.summary.isNotBlank()) {
+                    Text("What it shows", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                    Text(obs.summary, fontSize = 13.sp)
+                }
+                if (obs.objectsAndScenes.isNotBlank()) {
+                    InfoRow("Objects / scenes", obs.objectsAndScenes)
+                }
 
                 Text("AI keywords", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
                 if (keywords.isEmpty()) {
