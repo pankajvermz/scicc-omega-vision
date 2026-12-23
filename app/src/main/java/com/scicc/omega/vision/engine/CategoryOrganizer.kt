@@ -25,7 +25,7 @@ object CategoryOrganizer {
     }
 
     private fun haystack(o: ImageObservation): String =
-        normalize("${o.rawLabels} ${o.ocrText} ${o.displayName} ${o.bucketName}")
+        normalize("${o.rawLabels} ${o.keywords} ${o.ocrText} ${o.displayName} ${o.bucketName}")
 
     fun organize(raw: List<ImageObservation>, rules: CategoryRules): List<ImageObservation> {
         if (raw.isEmpty()) return raw
@@ -49,7 +49,7 @@ object CategoryOrganizer {
                 assigned[o.uri] = rename(rule.category)
                 pinned.add(o.uri)
             } else {
-                assigned[o.uri] = rename(o.categories().first())
+                assigned[o.uri] = rename(o.aiCategory.takeIf { it.isNotBlank() && o.aiConfidence >= 0.5f && !it.equals(CategoryClassifier.UNCATEGORIZED, true) } ?: o.categories().first())
             }
         }
 

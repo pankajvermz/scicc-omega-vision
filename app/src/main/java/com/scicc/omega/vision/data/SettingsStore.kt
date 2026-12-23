@@ -16,6 +16,13 @@ class SettingsStore(context: Context) {
     val apiKey: Flow<String> = store.data.map { SecretBox.decrypt(it[KEY_API] ?: "") }
     val useWebSearch: Flow<Boolean> = store.data.map { it[KEY_WEB] ?: true }
 
+    /** Gemini looks at every photo once to build its searchable record (uploads the photos). */
+    val deepAnalysis: Flow<Boolean> = store.data.map { it[KEY_DEEP] ?: true }
+
+    suspend fun setDeepAnalysis(value: Boolean) {
+        store.edit { it[KEY_DEEP] = value }
+    }
+
     suspend fun setApiKey(value: String) {
         store.edit { it[KEY_API] = SecretBox.encrypt(value) }
     }
@@ -26,6 +33,7 @@ class SettingsStore(context: Context) {
 
     private companion object {
         val KEY_API = stringPreferencesKey("gemini_api_key")
+        val KEY_DEEP = booleanPreferencesKey("deep_analysis")
         val KEY_WEB = booleanPreferencesKey("use_web_search")
     }
 }
