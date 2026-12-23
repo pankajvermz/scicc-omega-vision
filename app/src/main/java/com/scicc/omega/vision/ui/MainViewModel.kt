@@ -5,6 +5,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scicc.omega.vision.data.AppDatabase
 import com.scicc.omega.vision.data.ImageObservation
+import com.scicc.omega.vision.data.MediaItem
+import com.scicc.omega.vision.data.MediaKind
+import com.scicc.omega.vision.data.MediaRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.scicc.omega.vision.data.SettingsStore
 import com.scicc.omega.vision.engine.AiAnswer
 import com.scicc.omega.vision.engine.GalleryAnalyzer
@@ -48,6 +53,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val useWebSearch: StateFlow<Boolean> =
         settings.useWebSearch.stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
+    private val _images = MutableStateFlow<List<MediaItem>>(emptyList())
+    val images: StateFlow<List<MediaItem>> = _images.asStateFlow()
+    private val _videos = MutableStateFlow<List<MediaItem>>(emptyList())
+    val videos: StateFlow<List<MediaItem>> = _videos.asStateFlow()
+    private val _audios = MutableStateFlow<List<MediaItem>>(emptyList())
+    val audios: StateFlow<List<MediaItem>> = _audios.asStateFlow()
+
+    fun loadMedia() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val i = withContext(Dispatchers.IO) { MediaRepository.query(app, MediaKind.IMAGE) }
+            _images.value = i
+            val v = withContext(Dispatchers.IO) { MediaRepository.query(app, MediaKind.VIDEO) }
+            _videos.value = v
+            val a = withContext(Dispatchers.IO) { MediaRepository.query(app, MediaKind.AUDIO) }
+            _audios.value = a
+        }
+    }
+
     private val _selectedCategory = MutableStateFlow<String?>(null)
     val selectedCategory: StateFlow<String?> = _selectedCategory.asStateFlow()
 
@@ -81,6 +105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (scanJob?.isActive == true) return
         scanJob = viewModelScope.launch {
             _scanning.value = true
+            loadMedia()
             try {
                 val n = analyzer.scan(forceReanalyze) { _progress.value = it }
                 _status.value = if (n == 0) "Gallery is up to date" else "Analyzed $n image(s)"
