@@ -6,7 +6,7 @@ On-device Android gallery analyzer (Kotlin + Jetpack Compose, Material 3 dark).
 - Offline ML Kit **Image Labeling** (threshold 0.55) and **Latin OCR**.
 - Weighted classifier groups images into 10 categories.
 - Results stored in Room (`scicc_omega_vision.db`).
-- Ask AI about one image or the whole gallery (Gemini `gemini-2.5-flash`), optionally grounded with Google Search. Without an API key it falls back to a local keyword search.
+- Ask AI about one image or the whole gallery (Gemini `gemini-3.5-flash-lite` via the Interactions API), optionally grounded with Google Search. Without an API key it falls back to a local keyword search.
 
 Package: `com.scicc.omega.vision` - minSdk 26, compile/target SDK 35, Kotlin 2.0.21, AGP 8.7.2, JVM 17.
 

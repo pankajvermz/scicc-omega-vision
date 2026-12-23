@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,28 +85,81 @@ internal fun PermissionCard(onRequest: () -> Unit) {
 }
 
 @Composable
-internal fun ProgressBanner(progress: ScanProgress?) {
+internal fun ProgressBanner(progress: ScanProgress?, paused: Boolean = false, onTogglePause: () -> Unit = {}) {
     Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-            if (progress == null || progress.total == 0) {
-                Text("Preparing scan\u2026", fontSize = 13.sp)
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            } else {
-                Text(
-                    "Scanning ${progress.current}/${progress.total}  \u2022  ${progress.currentName}",
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { progress.current.toFloat() / progress.total.toFloat() },
-                    modifier = Modifier.fillMaxWidth()
-                )
+        Row(
+            Modifier.padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                if (progress == null || progress.total == 0) {
+                    Text("Preparing scan\u2026", fontSize = 13.sp)
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                } else {
+                    Text(
+                        (if (paused) "Paused " else "Scanning ") +
+                            "${progress.current}/${progress.total}  \u2022  ${progress.currentName}",
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { progress.current.toFloat() / progress.total.toFloat() },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
+            TextButton(onClick = onTogglePause) { Text(if (paused) "Resume" else "Pause") }
         }
     }
+}
+
+/** Visible banner for any AI failure, with optional retry. */
+@Composable
+internal fun ErrorBanner(message: String, onRetry: (() -> Unit)?, onDismiss: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                message,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                fontSize = 13.sp,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (onRetry != null) TextButton(onClick = onRetry) { Text("Retry") }
+            TextButton(onClick = onDismiss) { Text("Dismiss") }
+        }
+    }
+}
+
+/** Question dialog used by every "Ask AI" entry point (selection, category, search, image). */
+@Composable
+internal fun AskAiDialog(scopeLabel: String, count: Int, onSend: (String) -> Unit, onDismiss: () -> Unit) {
+    var q by rememberSaveable { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Ask AI") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Scope: $scopeLabel ($count images)", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+                OutlinedTextField(
+                    value = q,
+                    onValueChange = { q = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("e.g. List all links and websites in these images") },
+                    maxLines = 4
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSend(q) }, enabled = q.isNotBlank()) { Text("Ask") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 // ------------------------------------------------------------------ chat tab
@@ -116,6 +171,9 @@ internal fun ChatTab(
     imageCount: Int,
     geminiActive: Boolean,
     webSearch: Boolean,
+    scope: ChatScope?,
+    onClearScope: () -> Unit,
+    onCancel: () -> Unit,
     onSend: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -133,11 +191,17 @@ internal fun ChatTab(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    "Scope: All Images ($imageCount)",
+                    if (scope == null) "Scope: All Images ($imageCount)"
+                    else "Scope: ${scope.label} (${scope.uris.size})",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (scope != null) {
+                    TextButton(onClick = onClearScope) { Text("All images") }
+                }
                 Icon(
                     Icons.Default.Public,
                     contentDescription = null,
@@ -185,9 +249,12 @@ internal fun ChatTab(
                 value = input,
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Ask about all images\u2026") },
+                placeholder = { Text(if (scope == null) "Ask about all images\u2026" else "Ask about ${scope.label}\u2026") },
                 maxLines = 4
             )
+            if (asking) {
+                TextButton(onClick = onCancel) { Text("Stop") }
+            }
             IconButton(
                 onClick = {
                     onSend(input)
@@ -231,7 +298,13 @@ internal fun MessageBubble(message: ChatMessage) {
                         Text("Thinking\u2026")
                     }
                 } else {
-                    SelectionContainer { Text(message.text) }
+                    SelectionContainer {
+                        Text(
+                            message.text,
+                            color = if (message.error) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
                 if (!message.fromUser && message.webSearch && !message.pending) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -99,6 +100,7 @@ import coil.request.ImageRequest
 import com.scicc.omega.vision.data.ImageObservation
 import com.scicc.omega.vision.data.MediaItem
 import com.scicc.omega.vision.data.MediaKind
+import com.scicc.omega.vision.data.SearchIndex
 import com.scicc.omega.vision.data.toMediaItem
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,6 +123,10 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     val messages by vm.messages.collectAsState()
     val asking by vm.asking.collectAsState()
     val status by vm.status.collectAsState()
+    val aiError by vm.aiError.collectAsState()
+    val paused by vm.paused.collectAsState()
+    val chatScope by vm.chatScope.collectAsState()
+    val failedCount by vm.failedCount.collectAsState()
 
     val permissions = remember {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -147,6 +153,8 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     var imagesSub by rememberSaveable { mutableIntStateOf(0) }
     var viewer by remember { mutableStateOf<ViewerState?>(null) }
     val snackbar = remember { SnackbarHostState() }
+    // Ask AI dialog request from any view: scope label + images.
+    var askRequest by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
 
     LaunchedEffect(hasPermission) {
         if (hasPermission) {
@@ -218,7 +226,8 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
             if (!hasPermission) {
                 PermissionCard(onRequest = { permissionLauncher.launch(permissions) })
             } else {
-                if (scanning) ProgressBanner(progress)
+                aiError?.let { ErrorBanner(it, onRetry = { vm.retryAiError() }, onDismiss = { vm.dismissAiError() }) }
+                if (scanning) ProgressBanner(progress, paused, onTogglePause = { vm.togglePause() })
                 when (tab) {
                     0 -> ImagesTab(
                         images = images,
@@ -229,6 +238,10 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                         scanning = scanning,
                         onSelect = { vm.selectCategory(it) },
                         onReanalyze = { vm.startScan(true) },
+                        failedCount = failedCount,
+                        onRetryFailed = { vm.startScan(false, retryFailed = true) },
+                        onAsk = { label, uris -> askRequest = label to uris },
+                        onExpandQuery = { q, cb -> vm.expandQuery(q, cb) },
                         onOpen = openMedia,
                         modifier = Modifier.weight(1f)
                     )
@@ -245,7 +258,10 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                         imageCount = observations.size,
                         geminiActive = geminiActive,
                         webSearch = useWeb,
-                        onSend = { vm.askAllImages(it) },
+                        scope = chatScope,
+                        onClearScope = { vm.clearChatScope() },
+                        onCancel = { vm.cancelAsk() },
+                        onSend = { vm.ask(it) },
                         modifier = Modifier.weight(1f)
                     )
                     3 -> MediaTab(
@@ -276,6 +292,19 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         }
     }
 
+    askRequest?.let { (label, uris) ->
+        AskAiDialog(
+            scopeLabel = label,
+            count = uris.size,
+            onDismiss = { askRequest = null },
+            onSend = { q ->
+                vm.askAbout(label, uris, q)
+                askRequest = null
+                tab = 2
+            }
+        )
+    }
+
     val v = viewer
     if (v != null) {
         ImageViewer(
@@ -287,6 +316,10 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 vm.askAboutImage(obs, question)
                 viewer = null
                 tab = 2
+            },
+            onAskAll = { uris ->
+                viewer = null
+                askRequest = "Opened images" to uris
             }
         )
     }
@@ -317,10 +350,16 @@ private fun ImagesTab(
     scanning: Boolean,
     onSelect: (String?) -> Unit,
     onReanalyze: () -> Unit,
+    failedCount: Int,
+    onRetryFailed: () -> Unit,
+    onAsk: (String, List<String>) -> Unit,
+    onExpandQuery: (String, (List<String>) -> Unit) -> Unit,
     onOpen: (List<MediaItem>, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var query by rememberSaveable { mutableStateOf("") }
+    var expansions by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(query) { expansions = emptyList() }
     Column(modifier) {
         OutlinedTextField(
             value = query,
@@ -339,21 +378,28 @@ private fun ImagesTab(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
         )
         if (query.isNotBlank()) {
-            val q = query.trim().lowercase(Locale.ROOT)
-            val results = remember(observations, q) {
-                observations.filter {
-                    it.displayName.lowercase(Locale.ROOT).contains(q) ||
-                        it.rawLabels.contains(q) ||
-                        it.ocrText.lowercase(Locale.ROOT).contains(q) ||
-                        it.category.lowercase(Locale.ROOT).contains(q)
-                }.map { it.toMediaItem() }
+            val found = remember(observations, query, expansions) {
+                SearchIndex.search(observations, query, expansions)
             }
-            Text(
-                "${results.size} results",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
+            val results = remember(found) { found.map { it.toMediaItem() } }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "${results.size} results" + if (expansions.isNotEmpty()) " (+AI terms)" else "",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp
+                )
+                Row {
+                    TextButton(onClick = { onExpandQuery(query.trim()) { expansions = it } }) { Text("Expand with AI") }
+                    TextButton(
+                        onClick = { onAsk("Search: ${query.trim()}", found.map { it.uri }) },
+                        enabled = results.isNotEmpty()
+                    ) { Text("Ask AI") }
+                }
+            }
             ThumbGrid(results, onOpen = { onOpen(results, it) })
         } else {
             SubTabs(listOf("All", "Folders", "AI Categories"), sub, onSelect = onSub)
@@ -378,6 +424,9 @@ private fun ImagesTab(
                     scanning = scanning,
                     onSelect = onSelect,
                     onReanalyze = onReanalyze,
+                    failedCount = failedCount,
+                    onRetryFailed = onRetryFailed,
+                    onAsk = onAsk,
                     onOpen = onOpen
                 )
             }
@@ -389,7 +438,9 @@ private fun ImagesTab(
 private fun ThumbGrid(
     items: List<MediaItem>,
     onOpen: (Int) -> Unit,
-    captions: Map<String, String> = emptyMap()
+    captions: Map<String, String> = emptyMap(),
+    selectedUris: Set<String> = emptySet(),
+    onLongPress: ((Int) -> Unit)? = null
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
@@ -400,7 +451,13 @@ private fun ThumbGrid(
     ) {
         items(count = items.size, key = { items[it].uri }) { i ->
             val item = items[i]
-            MediaThumb(item, onClick = { onOpen(i) }, caption = captions[item.uri])
+            MediaThumb(
+                item,
+                onClick = { onOpen(i) },
+                caption = captions[item.uri],
+                selected = item.uri in selectedUris,
+                onLongClick = onLongPress?.let { f -> { f(i) } }
+            )
         }
     }
 }
@@ -412,8 +469,14 @@ private fun CategoriesView(
     scanning: Boolean,
     onSelect: (String?) -> Unit,
     onReanalyze: () -> Unit,
+    failedCount: Int,
+    onRetryFailed: () -> Unit,
+    onAsk: (String, List<String>) -> Unit,
     onOpen: (List<MediaItem>, Int) -> Unit
 ) {
+    var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(selected) { selectedUris = emptySet() }
+    val selecting = selectedUris.isNotEmpty()
     val counts = remember(observations) {
         observations.flatMap { it.categories() }.groupingBy { it }.eachCount().entries
             .sortedByDescending { it.value }
@@ -452,12 +515,39 @@ private fun CategoriesView(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                "${filtered.size} images",
+                if (selecting) "${selectedUris.size} selected" else "${filtered.size} images",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 13.sp
             )
-            OutlinedButton(onClick = onReanalyze, enabled = !scanning) {
-                Text("Re-analyze all")
+            Row {
+                TextButton(
+                    onClick = { onAsk("AI Category: ${selected ?: "All"}", filtered.map { it.uri }) },
+                    enabled = filtered.isNotEmpty()
+                ) { Text("Ask AI") }
+                if (failedCount > 0) {
+                    OutlinedButton(onClick = onRetryFailed, enabled = !scanning) { Text("Retry failed ($failedCount)") }
+                    Spacer(Modifier.width(6.dp))
+                }
+                OutlinedButton(onClick = onReanalyze, enabled = !scanning) {
+                    Text("Re-analyze all")
+                }
+            }
+        }
+        if (selecting) {
+            Surface(color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text("${selectedUris.size} selected", modifier = Modifier.weight(1f), fontSize = 13.sp)
+                    TextButton(onClick = { selectedUris = filtered.map { it.uri }.toSet() }) { Text("Select all") }
+                    Button(onClick = {
+                        onAsk("Selected images", selectedUris.toList())
+                        selectedUris = emptySet()
+                    }) { Text("Ask AI") }
+                    TextButton(onClick = { selectedUris = emptySet() }) { Text("Clear") }
+                }
             }
         }
         if (items.isEmpty()) {
@@ -468,7 +558,18 @@ private fun CategoriesView(
                 )
             }
         } else {
-            ThumbGrid(items, onOpen = { onOpen(items, it) }, captions = captions)
+            ThumbGrid(
+                items,
+                onOpen = { i ->
+                    if (selecting) {
+                        val u = items[i].uri
+                        selectedUris = if (u in selectedUris) selectedUris - u else selectedUris + u
+                    } else onOpen(items, i)
+                },
+                captions = captions,
+                selectedUris = selectedUris,
+                onLongPress = { i -> selectedUris = selectedUris + items[i].uri }
+            )
         }
     }
 }
@@ -614,7 +715,8 @@ private fun ImageViewer(
     startIndex: Int,
     obsMap: Map<String, ImageObservation>,
     onDismiss: () -> Unit,
-    onAsk: (ImageObservation, String) -> Unit
+    onAsk: (ImageObservation, String) -> Unit,
+    onAskAll: (List<String>) -> Unit
 ) {
     val pager = rememberPagerState(initialPage = startIndex.coerceIn(0, items.lastIndex)) { items.size }
     var showInfo by remember { mutableStateOf(false) }
@@ -658,7 +760,9 @@ private fun ImageViewer(
                     InfoPanel(
                         item = current,
                         obs = obs,
+                        relatedCount = items.size,
                         onAsk = onAsk,
+                        onAskAll = { onAskAll(items.map { it.uri }) },
                         modifier = Modifier.align(Alignment.BottomCenter)
                     )
                 } else {
@@ -685,7 +789,9 @@ private fun ImageViewer(
 private fun InfoPanel(
     item: MediaItem,
     obs: ImageObservation?,
+    relatedCount: Int,
     onAsk: (ImageObservation, String) -> Unit,
+    onAskAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var question by rememberSaveable(item.uri) { mutableStateOf("") }
@@ -720,12 +826,22 @@ private fun InfoPanel(
             } else {
                 InfoRow("Categories", obs.categories().joinToString(", "), highlight = true)
                 InfoRow("Resolution", "${obs.width} x ${obs.height}")
+                InfoRow("Analysis", obs.analysisStatus + if (obs.analysisSource == ImageObservation.SOURCE_GEMINI) " (AI)" else " (on-device)")
+                if (obs.analysisError.isNotBlank()) {
+                    Text(obs.analysisError, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+
+                if (obs.summary.isNotBlank()) {
+                    Text("Summary", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                    SelectionContainer { Text(obs.summary, fontSize = 13.sp) }
+                }
 
                 Text("AI keywords", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
-                if (keywords.isEmpty()) {
+                val kw = obs.keywordList().ifEmpty { keywords }
+                if (kw.isEmpty()) {
                     Text("No keywords above the confidence threshold", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 } else {
-                    keywords.forEach { Text("\u2022 $it", fontSize = 13.sp) }
+                    Text(kw.joinToString(", "), fontSize = 13.sp)
                 }
 
                 if (reasons.isNotEmpty()) {
@@ -754,6 +870,11 @@ private fun InfoPanel(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Ask")
+                }
+                if (relatedCount > 1) {
+                    OutlinedButton(onClick = onAskAll, modifier = Modifier.fillMaxWidth()) {
+                        Text("Ask AI about all $relatedCount related images")
+                    }
                 }
             }
         }
