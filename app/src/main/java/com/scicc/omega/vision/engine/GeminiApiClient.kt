@@ -3,6 +3,7 @@ package com.scicc.omega.vision.engine
 import android.content.Context
 import android.net.Uri
 import com.scicc.omega.vision.data.ImageObservation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -34,11 +35,11 @@ object LinkExtractor {
 }
 
 /**
- * Ask AI. Answers are grounded in the stored analysis records (summary, OCR, keywords, objects)
- * of the images in scope; thumbnails are attached for visual questions within API limits.
- *
- * Gemini is optional: when it has no key, is rate limited (HTTP 429), is cooling down, is down or
- * unreachable, the answer is produced locally from the stored index instead of showing an error.
+ * Ask AI. Zero configuration: the answer chain is
+ *   1. Gemini (only when the user optionally saved a key, and it is not cooling down),
+ *   2. free online help (Wikipedia + a free text AI over the stored image records; needs one-time consent),
+ *   3. a local search of the stored analysis (always available, works offline).
+ * Gemini 429 / 5xx / network errors never surface as a dead end; they fall through to the next step.
  */
 class GeminiApiClient(private val context: Context) {
 
@@ -52,12 +53,13 @@ class GeminiApiClient(private val context: Context) {
         scope: List<ImageObservation>,
         galleryTotal: Int
     ): AiAnswer {
+        consentCommand(question)?.let { return it }
         if (scope.isEmpty()) return AiAnswer("There are no analyzed images in this scope yet.", offline = true)
-        if (apiKey.isBlank()) return local(question, scopeLabel, scope, "no Gemini API key saved")
+        if (apiKey.isBlank()) return fallback(question, scopeLabel, scope, "no Gemini key needed or saved")
 
         val cooldownLeftMs = cooldownUntilMs - System.currentTimeMillis()
         if (cooldownLeftMs > 0) {
-            return local(
+            return fallback(
                 question, scopeLabel, scope,
                 "Gemini is cooling down after a rate limit (about ${(cooldownLeftMs / 1000) + 1}s left)"
             )
@@ -65,14 +67,104 @@ class GeminiApiClient(private val context: Context) {
 
         return try {
             askGemini(apiKey, useWebSearch, question, scopeLabel, scope, galleryTotal)
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: GeminiException) {
             if (e.httpCode == 429) cooldownUntilMs = System.currentTimeMillis() + COOLDOWN_MS
-            local(question, scopeLabel, scope, e.message ?: "Gemini unavailable")
+            fallback(question, scopeLabel, scope, e.message ?: "Gemini unavailable")
         } catch (e: Exception) {
-            local(question, scopeLabel, scope, "Gemini failed: ${e.message ?: e.javaClass.simpleName}")
+            fallback(question, scopeLabel, scope, "Gemini failed: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    // ---------------------------------------------------------------- consent by chat
+
+    private fun consentCommand(question: String): AiAnswer? {
+        val q = question.trim()
+        return when {
+            ENABLE_CMD.containsMatchIn(q) -> {
+                KeylessEngine.setConsent(context, true)
+                AiAnswer(
+                    "Online help is ON. When you ask a question, the app may send your question, the text stored " +
+                        "about the matching images (OCR text, labels, summaries, file names) to the free Pollinations text AI, " +
+                        "and a few keywords to Wikipedia. Photo pixels are never uploaded. " +
+                        "The free service is best effort and limited (about 1 request per 45 seconds and ~100 a day); " +
+                        "when it is busy the app answers locally. Type \"disable online help\" to turn it off.",
+                    offline = true
+                )
+            }
+            DISABLE_CMD.containsMatchIn(q) -> {
+                KeylessEngine.setConsent(context, false)
+                AiAnswer("Online help is OFF. Nothing is sent anywhere; answers come from your on-device index.", offline = true)
+            }
+            else -> null
+        }
+    }
+
+    // ---------------------------------------------------------------- fallback chain
+
+    private suspend fun fallback(
+        question: String,
+        label: String,
+        scope: List<ImageObservation>,
+        reason: String
+    ): AiAnswer {
+        val localAnswer = local(question, label, scope, reason)
+        if (!KeylessEngine.hasConsent(context)) {
+            return localAnswer.copy(text = localAnswer.text + "\n\n" + CONSENT_HINT)
+        }
+        val wait = KeylessEngine.textBlockedForMs()
+        if (wait > 0) {
+            return localAnswer.copy(
+                text = localAnswer.text + "\n\nFree online AI is resting (provider limit), about ${wait / 1000 + 1}s left."
+            )
+        }
+        return try {
+            onlineText(question, label, scope)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GeminiException) {
+            localAnswer.copy(text = localAnswer.text + "\n\nFree online AI was not used: ${e.message}")
+        } catch (e: Exception) {
+            localAnswer.copy(text = localAnswer.text + "\n\nFree online AI was not used: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** Text-only reasoning over stored records (+ Wikipedia facts). It cannot see pixels, and says so. */
+    private suspend fun onlineText(question: String, label: String, scope: List<ImageObservation>): AiAnswer {
+        val t = tokens(question)
+        val ordered = rank(question, scope)
+        val single = scope.size == 1
+        val shown = ordered.take(if (single) 1 else 12)
+        val breakdown = scope.flatMap { it.categories() }.groupingBy { it }.eachCount()
+            .entries.sortedByDescending { it.value }.take(10)
+
+        val wikiQuery = (t + if (single) shown[0].keywordList().take(2) else emptyList()).take(6).joinToString(" ")
+        val wanted = single || KNOWLEDGE.containsMatchIn(question)
+        val wiki = if (wanted) KeylessEngine.wikipedia(wikiQuery) else emptyList()
+
+        val prompt = buildString {
+            appendLine("Scope: $label (${scope.size} image(s)).")
+            if (!single) {
+                appendLine("Category counts (exact):")
+                breakdown.forEach { appendLine("- ${it.key}: ${it.value}") }
+            }
+            appendLine("Stored records of the most relevant images:")
+            shown.forEachIndexed { i, o -> appendLine(record(i + 1, o, if (single) 1200 else 250)) }
+            if (wiki.isNotEmpty()) {
+                appendLine("Wikipedia extracts:")
+                wiki.forEach { appendLine("- ${it.title}: ${it.extract}") }
+            }
+            appendLine("User question: $question")
+        }
+        val reply = KeylessEngine.complete(ONLINE_SYSTEM_PROMPT, prompt)
+        val footer = "\n\n(Free online AI, text only: based on stored image descriptions, not on the picture itself." +
+            (if (wiki.isNotEmpty()) " Wikipedia was searched for facts." else "") + ")"
+        return AiAnswer(
+            reply + footer,
+            sources = wiki.map { WebSource(it.title + " - Wikipedia", it.url) },
+            usedWebSearch = wiki.isNotEmpty()
+        )
     }
 
     private suspend fun askGemini(
@@ -208,7 +300,7 @@ class GeminiApiClient(private val context: Context) {
 
     private fun isVisualQuestion(q: String): Boolean = VISUAL.containsMatchIn(q)
 
-    // ---------------------------------------------------------------- local (no Gemini) answers
+    // ---------------------------------------------------------------- local answers
 
     private fun local(question: String, label: String, scope: List<ImageObservation>, reason: String): AiAnswer =
         if (scope.size == 1) offlineSingle(question, scope[0], reason) else offlineScope(question, label, scope, reason)
@@ -218,7 +310,7 @@ class GeminiApiClient(private val context: Context) {
         val breakdown = all.flatMap { it.categories() }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
         val wantsLinks = LINK_WORDS.containsMatchIn(question)
         val text = buildString {
-            appendLine("Answered locally from your stored image index ($reason). Gemini will be used again automatically when available.")
+            appendLine("Answered locally from your stored image index ($reason).")
             appendLine()
             appendLine("Scope: $label - ${all.size} analyzed images.")
             appendLine("Categories:")
@@ -316,6 +408,25 @@ class GeminiApiClient(private val context: Context) {
 
         /** Shared across instances: after a 429 Gemini is not called again until this time. */
         @Volatile var cooldownUntilMs: Long = 0L
+
+        val ENABLE_CMD = Regex("\\b(enable|turn on|allow|activate)\\s+online\\s+(help|ai)\\b", RegexOption.IGNORE_CASE)
+        val DISABLE_CMD = Regex("\\b(disable|turn off|stop|deactivate)\\s+online\\s+(help|ai)\\b", RegexOption.IGNORE_CASE)
+        val KNOWLEDGE = Regex(
+            "\\b(what is|what are|who is|identify|explain|meaning|purpose|about|genuine|correct|true|origin|history|medicine|plant|animal|product)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        const val CONSENT_HINT =
+            "Want smarter answers with no setup or API key? Type \"enable online help\". That sends your question and the " +
+                "text stored about the matching images (OCR, labels, summaries) to a free online AI, and keywords to Wikipedia. " +
+                "Photo pixels are never uploaded. Type \"disable online help\" any time."
+
+        const val ONLINE_SYSTEM_PROMPT =
+            "You answer questions about a user's phone photos. You CANNOT see the pictures: you only get text records " +
+                "(file name, category, summary, keywords, OCR text) and sometimes Wikipedia extracts. Use only that. " +
+                "Label each claim as confirmed (stated in the records or extracts) or probable/unverified. " +
+                "If the records do not contain enough to answer, say so plainly and never invent facts. " +
+                "Refer to images by number and file name. Use the exact counts given. Be concise."
 
         val VISUAL = Regex(
             "\\b(see|look|looks|show|shows|shown|color|colour|wear|wearing|wears|describe|picture|photo|image|" +
