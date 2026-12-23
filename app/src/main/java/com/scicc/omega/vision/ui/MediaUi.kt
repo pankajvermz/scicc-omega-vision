@@ -1,5 +1,8 @@
 package com.scicc.omega.vision.ui
 
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.filled.CheckCircle
+
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -158,12 +161,15 @@ private fun DateHeader(title: String, count: Int) {
 
 // ------------------------------------------------------------------ thumbnails
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun MediaThumb(
     item: MediaItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    caption: String? = null
+    caption: String? = null,
+    selected: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val loader = remember { MediaLoaders.get(context) }
@@ -172,7 +178,7 @@ internal fun MediaThumb(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         AsyncImage(
             model = ImageRequest.Builder(context).data(item.uri).size(300).crossfade(true).build(),
@@ -181,6 +187,15 @@ internal fun MediaThumb(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
+        if (selected) {
+            Box(Modifier.fillMaxSize().background(Color(0x663B82F6)))
+            Icon(
+                Icons.Default.CheckCircle,
+                contentDescription = "Selected",
+                tint = Color.White,
+                modifier = Modifier.align(Alignment.TopStart).padding(4.dp).size(22.dp)
+            )
+        }
         if (item.kind == MediaKind.VIDEO) {
             Box(
                 Modifier
